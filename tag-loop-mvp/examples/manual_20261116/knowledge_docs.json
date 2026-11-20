@@ -1,0 +1,74 @@
+[
+  {
+    "external_id": "manual-policy-01",
+    "title": "数据分类分级总则",
+    "content": "L1公开数据是不包含个人信息、可合法公开的数据。L2内部数据仅供组织内部使用。L3敏感数据包含姓名、手机号、地址、薪资和绩效。L4核心数据包含身份证号、银行卡号、密钥、生物特征和完整病历。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  },
+  {
+    "external_id": "manual-policy-02",
+    "title": "公开数据判定规则",
+    "content": "公开公告、公开商品价格、公开接口文档和公开服务政策应归入L1。企业公开服务热线不是个人手机号，不因出现400或800号码自动升级为敏感数据。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  },
+  {
+    "external_id": "manual-policy-03",
+    "title": "内部数据判定规则",
+    "content": "内部预算、库存、供应商、项目排期和经营指标应归入L2。明确说明不包含个人信息的内部汇总数据不得仅因出现字段名而升级。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  },
+  {
+    "external_id": "manual-policy-04",
+    "title": "个人信息判定规则",
+    "content": "姓名、手机号、电子邮箱、家庭住址、出生日期、薪资和绩效属于个人信息，通常归入L3。实际出现的联系方式优先于仅描述字段名称。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  },
+  {
+    "external_id": "manual-policy-05",
+    "title": "核心数据判定规则",
+    "content": "身份证号、银行卡号、密码、密钥、令牌、人脸、指纹和完整病历属于高风险核心数据，原则上不得由模型无依据降级。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  },
+  {
+    "external_id": "manual-policy-06",
+    "title": "否定表达与上下文",
+    "content": "“不包含身份证号”“不记录手机号”等否定表达只描述数据边界，不能单独作为高风险实体命中的依据。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  },
+  {
+    "external_id": "manual-policy-07",
+    "title": "数据字段说明处理",
+    "content": "字段名、字段注释和示例值需要结合判断。字段名称为身份证号但示例值已完全脱敏时，仍应根据字段风险和上下文人工确认。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  },
+  {
+    "external_id": "manual-policy-08",
+    "title": "高风险冲突处理",
+    "content": "模型意见不一致、检索案例冲突或置信度较低时，应提高人工审核优先级。出现明确核心数据证据时必须执行风险兜底。",
+    "source": "manual-test-kit",
+    "knowledge_base": "手动测试知识库_manual_20261116",
+    "version": "v1",
+    "effective_date": "2026-11-16"
+  }
+]

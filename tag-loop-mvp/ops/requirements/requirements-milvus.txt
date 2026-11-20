@@ -1,0 +1,4 @@
+pymilvus>=2.5,<3
+milvus-lite>=3.0,<4
+fastapi>=0.100
+uvicorn>=0.20
