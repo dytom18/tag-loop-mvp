@@ -4,4 +4,5 @@ joblib>=1.4,<2
 fastapi>=0.100
 uvicorn>=0.20
 jieba>=0.42
+openpyxl>=3.1.5,<3.2
 

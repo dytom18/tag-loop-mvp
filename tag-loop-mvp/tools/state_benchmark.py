@@ -112,7 +112,7 @@ def main():
     # The benchmark's test doubles do not require any running service.
     os.environ.pop("TAGLOOP_BGE_URL", None)
     sys.path.insert(0, str(ROOT / "tests"))
-    from test_app import FakeEntityExtractor, FakeJevEngine, FakeNeuralLearner, FakeRAGService
+    from test_app import FakeJevEngine, FakeNeuralLearner, FakeRAGService
 
     rows = []
     for filename, split in (("review.csv", "review"), ("training.csv", "labeled")):
@@ -136,7 +136,6 @@ def main():
             app = create_app(
                 store,
                 jev_engine=FakeJevEngine(),
-                entity_extractor=FakeEntityExtractor(),
                 neural_learner=FakeNeuralLearner(),
                 rag_service=FakeRAGService(),
             )

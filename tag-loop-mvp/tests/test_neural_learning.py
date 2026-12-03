@@ -25,6 +25,15 @@ def fake_encoder(texts: list[str]) -> np.ndarray:
 
 
 class NeuralKnowledgeLearnerTests(unittest.TestCase):
+    def test_disconnected_bge_skips_feedback_without_loading_old_heads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            learner = NeuralKnowledgeLearner(Path(temp), None)
+            self.assertFalse(learner.ready("CRM"))
+            self.assertTrue(learner.learn("CRM", "审核样本", "L3 敏感")["skipped"])
+            self.assertEqual(list(Path(temp).glob("*.joblib")), [])
+            with self.assertRaisesRegex(ValueError, "BGE"):
+                learner.adapt_domain("CRM", [("样本", "L3 敏感")])
+
     def test_domains_have_isolated_adapter_heads(self):
         with tempfile.TemporaryDirectory() as temp:
             learner = NeuralKnowledgeLearner(Path(temp), fake_encoder)

@@ -17,12 +17,19 @@ data/neural_adapters/
 models/bge/
 models/setfit/
 models/setfit-legacy-512/
+models/reason_base/
+models/reason_models/
 vendor/jev/
 .paddlenlp_home/
 .paddle_home/
 models/experiments/
 logs/
 tmp/
+/dist/
 .runtime.json
 examples/manual_20261116/loaded.json
 
+
+frontend/node_modules/
+frontend/dist/
+data/frontend.runtime.json

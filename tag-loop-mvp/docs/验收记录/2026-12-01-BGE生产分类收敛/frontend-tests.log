@@ -1,0 +1,17 @@
+
+> tagloop-frontend@0.1.0 test
+> vitest run
+
+
+ RUN  v3.2.7 C:/Users/hp/OneDrive/文档/wangan/tag-loop-mvp/frontend
+
+ ✓ tests/workspace.test.js (3 tests) 2ms
+ ✓ tests/review.test.js (10 tests) 8ms
+ ✓ tests/import.test.js (9 tests) 18ms
+ ✓ tests/import-component.test.js (2 tests) 41ms
+
+ Test Files  4 passed (4)
+      Tests  24 passed (24)
+   Start at  17:11:14
+   Duration  943ms (transform 148ms, setup 0ms, collect 376ms, tests 69ms, environment 2.02s, prepare 378ms)
+

@@ -94,7 +94,7 @@ def _case_signal(examples: list[dict], labels: list[str]) -> dict:
 
 def _evidence_floor(
     rule_evidence: list[dict],
-    uie_entities: list[dict],
+    entities: list[dict],
     labels: list[str],
 ) -> dict | None:
     options = []
@@ -108,7 +108,7 @@ def _evidence_floor(
                     "kind": "rule",
                 }
             )
-    for item in uie_entities:
+    for item in entities:
         label = item.get("suggested_label")
         if label in labels:
             options.append(
@@ -128,7 +128,7 @@ def fuse_predictions(
     candidates: list[dict],
     labels: list[str],
     rule_evidence: list[dict] | None = None,
-    uie_entities: list[dict] | None = None,
+    entities: list[dict] | None = None,
     examples: list[dict] | None = None,
     apply_case_boost: bool = True,
     enforce_evidence: bool = True,
@@ -174,7 +174,7 @@ def fuse_predictions(
     for label in labels:
         scores[label] /= max(effective_weight, 1e-9)
 
-    floor = _evidence_floor(rule_evidence or [], uie_entities or [], labels)
+    floor = _evidence_floor(rule_evidence or [], entities or [], labels)
     if floor:
         scores[floor["label"]] += 0.08
         total = sum(scores.values())
@@ -315,7 +315,7 @@ def assess_single_prediction(
     prediction: dict,
     labels: list[str],
     rule_evidence: list[dict] | None = None,
-    uie_entities: list[dict] | None = None,
+    entities: list[dict] | None = None,
     examples: list[dict] | None = None,
 ) -> dict:
     """Return review-priority metadata without changing a selected engine."""
@@ -323,7 +323,7 @@ def assess_single_prediction(
         candidates=[prediction],
         labels=labels,
         rule_evidence=rule_evidence,
-        uie_entities=uie_entities,
+        entities=entities,
         examples=examples,
         apply_case_boost=False,
         enforce_evidence=False,

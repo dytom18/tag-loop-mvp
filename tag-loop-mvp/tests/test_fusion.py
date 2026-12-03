@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from src.entity_extractor import classify_entity_type
+from src.sensitive_rules import classify_entity_type
 from src.fusion import assess_single_prediction, fuse_predictions
 
 

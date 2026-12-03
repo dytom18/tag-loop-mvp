@@ -69,6 +69,7 @@ class RetrievalTests(unittest.TestCase):
                 limit=5,
             )
             self.assertTrue(results)
+            self.assertEqual(service.status()["knowledge_bases"], {"人事知识库": 1, "合同知识库": 1})
             self.assertTrue(
                 all(item["knowledge_base"] == "人事知识库" for item in results)
             )
@@ -120,6 +121,33 @@ class RetrievalTests(unittest.TestCase):
             self.assertFalse(
                 service.list_documents(knowledge_base="人事知识库")
             )
+
+    def test_embedding_outage_keeps_scoped_keyword_retrieval(self):
+        offline = False
+
+        def toggled_encoder(texts):
+            if offline:
+                raise ConnectionError("BGE 服务已断开")
+            return fake_encoder(texts)
+
+        with tempfile.TemporaryDirectory() as temp:
+            service = RAGKnowledgeService(Path(temp) / "rag.sqlite3", toggled_encoder)
+            for kb in ("CRM", "其他企业"):
+                service.add_document(
+                    title="客户分级制度", content="客户手机号仅限售后回访，属于敏感数据。",
+                    knowledge_base=kb,
+                )
+                service.index_case(
+                    record_id=1 if kb == "CRM" else 2,
+                    text="客户手机号用于售后回访", human_label="L3 敏感",
+                    knowledge_base=kb,
+                )
+            offline = True
+            results = service.search("客户手机号售后回访", "CRM")
+            self.assertEqual({item["kind"] for item in results}, {"policy", "case"})
+            self.assertTrue(all(item["knowledge_base"] == "CRM" for item in results))
+            self.assertTrue(all("bm25_score" in item for item in results))
+            self.assertTrue(all("vector_rank" not in item for item in results))
 
 
 if __name__ == "__main__":

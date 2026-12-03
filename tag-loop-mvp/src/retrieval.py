@@ -600,10 +600,10 @@ class RAGKnowledgeService:
         self.encoder = encoder
         self.encoder_id = encoder_id
         self.backend = SQLiteVectorBackend(self.db_path)
-        configured_dense = dense_url or os.getenv("TAGLOOP_MILVUS_URL")
+        configured_dense = dense_url if dense_url is not None else os.getenv("TAGLOOP_MILVUS_URL")
         remote_dense = (
             HTTPDenseBackend(configured_dense)
-            if configured_dense
+            if configured_dense and self.encoder is not None
             else None
         )
         self.dense_backend = (
@@ -611,7 +611,7 @@ class RAGKnowledgeService:
             if remote_dense and remote_dense.health() is not None
             else self.backend
         )
-        configured_bm25 = bm25_url or os.getenv("TAGLOOP_BM25_URL")
+        configured_bm25 = bm25_url if bm25_url is not None else os.getenv("TAGLOOP_BM25_URL")
         remote_bm25 = (
             HTTPBM25Backend(configured_bm25)
             if configured_bm25
@@ -650,7 +650,8 @@ class RAGKnowledgeService:
 
     def _embed(self, texts: list[str]) -> np.ndarray:
         if self.encoder is None:
-            raise ValueError("RAG 编码器不可用")
+            # Lexical-only pilots store the text and metadata in the same index.
+            return np.empty((len(texts), 0), dtype="float32")
         vectors = np.asarray(self.encoder(texts), dtype="float32")
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         return vectors / np.clip(norms, 1e-9, None)
@@ -680,6 +681,7 @@ class RAGKnowledgeService:
             ).hexdigest()[:20]
         )
         chunks = split_knowledge_text(content)
+        content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         vectors = self._embed(chunks)
         now = _now()
         with self.database() as connection:
@@ -753,6 +755,7 @@ class RAGKnowledgeService:
                         "title": title,
                         "source": source,
                         "version": version,
+                        "content_sha256": content_sha256,
                         "suggested_label": suggested_label,
                         "effective_date": effective_date,
                         "created_at": created_at,
@@ -825,23 +828,30 @@ class RAGKnowledgeService:
         if not query.strip():
             return []
         knowledge_base = knowledge_base.strip() or "默认知识库"
-        vector = self._embed([query])[0]
-        try:
-            dense = self.dense_backend.search(
-                vector,
-                knowledge_base=knowledge_base,
-                encoder_id=self.encoder_id,
-                kinds=kinds,
-                limit=max(limit * 4, 20),
-            )
-        except Exception:
-            dense = self.backend.search(
-                vector,
-                knowledge_base=knowledge_base,
-                encoder_id=self.encoder_id,
-                kinds=kinds,
-                limit=max(limit * 4, 20),
-            )
+        dense = []
+        if self.encoder is not None:
+            try:
+                vector = self._embed([query])[0]
+            except Exception:
+                # Existing policy/case text remains searchable while BGE is offline.
+                vector = None
+            if vector is not None:
+                try:
+                    dense = self.dense_backend.search(
+                        vector,
+                        knowledge_base=knowledge_base,
+                        encoder_id=self.encoder_id,
+                        kinds=kinds,
+                        limit=max(limit * 4, 20),
+                    )
+                except Exception:
+                    dense = self.backend.search(
+                        vector,
+                        knowledge_base=knowledge_base,
+                        encoder_id=self.encoder_id,
+                        kinds=kinds,
+                        limit=max(limit * 4, 20),
+                    )
         try:
             lexical = self.bm25_backend.search_bm25(
                 query,
@@ -961,20 +971,26 @@ class RAGKnowledgeService:
 
     def status(self) -> dict:
         with self.database() as connection:
-            documents = connection.execute(
-                "SELECT COUNT(*) FROM knowledge_documents WHERE status = 'active'"
-            ).fetchone()[0]
+            knowledge_bases = dict(connection.execute(
+                """
+                SELECT knowledge_base, COUNT(*)
+                FROM knowledge_documents
+                WHERE status = 'active'
+                GROUP BY knowledge_base
+                """
+            ).fetchall())
         return {
             "name": "RAG 知识检索",
-            "available": self.encoder is not None,
+            "available": True,
             "running": True,
-            "documents": int(documents),
+            "documents": sum(knowledge_bases.values()),
+            "knowledge_bases": knowledge_bases,
             "vectors": self.backend.status(),
             "encoder_id": self.encoder_id,
             "backend": (
                 "Milvus HTTP service"
                 if self.dense_backend is not self.backend
-                else "SQLite local vector backend"
+                else "SQLite local vector backend" if self.encoder is not None else "Keyword search"
             ),
             "bm25_backend": (
                 "remote HTTP service"
@@ -983,7 +999,7 @@ class RAGKnowledgeService:
             ),
             "fts5": True,
             "bm25_tokenizer": "jieba search + Chinese bigram + unicode61",
-            "algorithm": "Dense cosine + SQLite FTS5 BM25 + RRF",
+            "algorithm": "Dense cosine + SQLite FTS5 BM25 + RRF" if self.encoder is not None else "SQLite FTS5 BM25",
         }
 
     def sync_remote_indexes(self) -> dict:

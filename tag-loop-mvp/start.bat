@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set TAGLOOP_SKIP_BROWSER=true
+if not defined TAGLOOP_SKIP_BROWSER set "TAGLOOP_SKIP_BROWSER=false"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0ops\start.ps1"
 if errorlevel 1 (
   echo.
@@ -10,5 +10,5 @@ if errorlevel 1 (
   exit /b 1
 )
 echo.
-echo Open http://127.0.0.1:4173/ in your browser.
+echo Ready. The browser opens automatically. If needed, open http://127.0.0.1:4173/
 exit /b 0

@@ -30,7 +30,7 @@ class NeuralKnowledgeLearner:
         self,
         adapter_dir: Path,
         encoder,
-        encoder_id: str = "uie-ernie-768",
+        encoder_id: str = "bge-base-zh-768",
     ):
         self.adapter_dir = Path(adapter_dir)
         self.adapter_dir.mkdir(parents=True, exist_ok=True)
@@ -195,7 +195,10 @@ class NeuralKnowledgeLearner:
 
     def ready(self, domain: str) -> bool:
         with self.lock:
-            return bool(self._load(domain)["labels"])
+            if self.encoder is None:
+                return False
+            adapter = self._load(domain)
+            return bool(adapter["labels"]) and adapter.get("encoder_id") == self.encoder_id
 
     def domain_status(self, domain: str) -> dict:
         with self.lock:
@@ -219,6 +222,8 @@ class NeuralKnowledgeLearner:
         domain: str,
         samples: list[tuple[str, str]],
     ) -> dict:
+        if self.encoder is None:
+            raise ValueError("BGE 向量服务不可用，请启动服务后重试训练")
         usable = [
             (text, label)
             for text, label in samples
@@ -311,6 +316,8 @@ class NeuralKnowledgeLearner:
         self._save(adapter)
 
     def learn(self, domain: str, text: str, label: str) -> dict:
+        if self.encoder is None:
+            return {"available": False, "skipped": True, "reason": "BGE 服务不可用，审核样本已保存"}
         if not text.strip() or not label:
             raise ValueError("学习样本和标签不能为空")
         sample_hash = _sample_key(text, label)
@@ -338,6 +345,8 @@ class NeuralKnowledgeLearner:
         domain: str,
         samples: list[tuple[str, str]],
     ) -> dict:
+        if self.encoder is None:
+            raise ValueError("BGE 向量服务不可用，请启动服务后重试训练")
         usable = [
             (text, label)
             for text, label in samples
@@ -388,6 +397,9 @@ class NeuralKnowledgeLearner:
             return self._predict_vector(adapter, vector)
 
     def status(self) -> dict:
+        if self.encoder is None:
+            return {"name": "本库 BGE 分类器", "available": False, "running": False,
+                    "model": None, "domains": [], "error": "BGE 向量服务不可用"}
         with self.lock:
             domains = []
             for path in sorted(self.adapter_dir.glob("*.joblib")):
@@ -409,11 +421,11 @@ class NeuralKnowledgeLearner:
                 "name": "知识库神经适配器",
                 "available": bool(domains),
                 "running": True,
-                "model": "frozen-ERNIE + per-domain adapter",
+                "model": "frozen encoder + per-domain adapter",
                 "device": "cpu",
                 "domains": domains,
                 "algorithm": (
-                    "冻结ERNIE语义编码 + 知识库独立分类头 + 原型记忆"
+                    "冻结语义编码 + 知识库独立分类头 + 原型记忆"
                 ),
             }
 

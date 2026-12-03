@@ -1,0 +1,5 @@
+﻿external_id,text,source,asset_path,category,purpose,owner,sharing,revision,scan_category,inventory_round,scan_sample
+CRM-001,官网客服热线,澄禾零售CRM,crm.public.service_line,客服电话,官网服务联系,客服部,对外,r1,客服电话,第一期,
+CRM-002,门店日营业统计,澄禾零售CRM,crm.ops.daily_outlet_stats,运营统计,门店运营复盘,运营部,内部,r1,运营统计,第一期,
+CRM-003,客户联系邮箱,澄禾零售CRM,crm.customer.contact_email,电子邮箱,客服售后回访,客服部,内部,r1,,第一期,customer-demo@example.invalid
+CRM-004,客服回访备注,澄禾零售CRM,crm.support.callback_note,运营统计,客服售后回访,客服部,内部,r1,,第一期,callback-demo@example.invalid

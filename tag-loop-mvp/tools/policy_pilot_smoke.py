@@ -77,14 +77,33 @@ def check_round_trip(client, run_dir, knowledge_base):
 
     query = client.get(f"/api/records?batch_id={batch_id}&page_size=100").get_json()
     assert query["total"] == len(input_rows) == len(query["items"])
+    bulk = client.get(f"/api/records?batch_id={batch_id}&status=bulk&page_size=100").get_json()
+    individual = client.get(f"/api/records?batch_id={batch_id}&status=individual&page_size=100").get_json()
+    bulk_ids = {row["id"] for row in bulk["items"]}
+    individual_ids = {row["id"] for row in individual["items"]}
+    assert bulk_ids and individual_ids and not bulk_ids.intersection(individual_ids)
+    assert bulk_ids | individual_ids == {row["id"] for row in query["items"]}
+    assert all(row["machine_label"] == truth[row["external_id"]] for row in bulk["items"])
+    reviewer = "试点流程验证"
+    selection = [{"id": row["id"], "token": row["bulk_review_token"]} for row in bulk["items"]]
+    response = client.post(f"/api/batches/{batch_id}/bulk-review", json={
+        "items": selection,
+        "reviewer": reviewer,
+    })
+    assert response.status_code == 200, response.get_json()
+    saved = response.get_json()
+    assert {row["id"] for row in saved["accepted"]} == bulk_ids and not saved["skipped"]
+    for row in saved["accepted"]:
+        assert wait_for_task(client, row["task"])["rag_indexed"]
+
     corrected = 0
-    for row in query["items"]:
+    for row in individual["items"]:
         chosen = truth[row["external_id"]]
         changed = chosen != row["machine_label"]
         corrected += changed
         response = client.post(f"/api/records/{row['id']}/review", json={
             "label": chosen,
-            "reviewer": "试点流程验证",
+            "reviewer": reviewer,
             "note": "测试回填使用样本清单中的已知标签。" if changed else "",
         })
         assert response.status_code == 200, response.get_json()
@@ -94,17 +113,27 @@ def check_round_trip(client, run_dir, knowledge_base):
     rows = export_batch(client, batch_id)
     lookup = {row["external_id"]: row for row in rows}
     assert len(rows) == len(lookup) == len(input_rows)
+    bulk_assets = {row["external_id"] for row in bulk["items"]}
+    bulk_audit_ids = set()
     for asset in input_rows:
         row = lookup[asset["external_id"]]
         assert row["final_label"] == truth[asset["external_id"]]
-        assert row["reviewer"] == "试点流程验证"
-        assert row["reviewed_at"] and row["prompt_version"] and json.loads(row["review_history"])
+        assert row["reviewer"] == reviewer
+        history = json.loads(row["review_history"])
+        assert row["reviewed_at"] and row["prompt_version"] and len(history) == 1
+        details = history[0]["details"]
+        assert (details.get("method") == "bulk") == (row["external_id"] in bulk_assets)
+        if row["external_id"] in bulk_assets:
+            assert details["bulk_review_id"] and details["policy_references"]
+            bulk_audit_ids.add(details["bulk_review_id"])
         if row["review_action"] == "corrected":
             assert row["review_note"]
+    assert len(bulk_audit_ids) == 1
     citations = sum(bool(json.loads(row["policy_references"])) for row in rows)
     assert citations
     print("Round trip:", {
-        "imported": len(input_rows), "corrected": corrected, "citations": citations, "filled": len(lookup),
+        "imported": len(input_rows), "bulk": len(bulk_ids), "individual": len(individual_ids),
+        "corrected": corrected, "citations": citations, "filled": len(lookup),
     }, flush=True)
 
 

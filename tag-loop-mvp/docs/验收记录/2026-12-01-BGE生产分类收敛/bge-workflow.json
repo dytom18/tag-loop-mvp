@@ -1,0 +1,25 @@
+{
+  "training": {
+    "knowledge_base": "手动测试知识库_manual_20261116_bge_verified",
+    "model": {
+      "base_model": "BAAI/bge-base-zh-v1.5",
+      "classes": [
+        "L1 公开",
+        "L2 内部",
+        "L3 敏感",
+        "L4 核心"
+      ],
+      "device": "cuda",
+      "domain": "手动测试知识库_manual_20261116_bge_verified",
+      "embedding_dim": 768,
+      "encoder_finetunes": 1,
+      "head_updates": 1,
+      "samples_seen": 321,
+      "updated_at": "2026-12-01T09:06:52+00:00"
+    },
+    "samples": 321
+  },
+  "latest_review_updates": 20,
+  "all_tasks_completed": true,
+  "legacy_model_files_created": false
+}

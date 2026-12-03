@@ -56,7 +56,7 @@ EVIDENCE_PATTERNS = [
         "内部业务",
         re.compile(r"营收|收入|经营指标|订单金额|库存|供应商|项目|部门|预算|成本"),
     ),
-    ("公开信息", re.compile(r"公开|公告|商品介绍|产品说明|服务政策|常见问题")),
+    ("公开信息", re.compile(r"(?<!不)(?<!未)(?<!不得)(?<!禁止)(?<!严禁)公开|公告|商品介绍|产品说明|服务政策|常见问题")),
 ]
 
 RISK_BY_EVIDENCE = {
@@ -72,26 +72,36 @@ RISK_BY_EVIDENCE = {
     "公开信息": "L1 公开",
 }
 
+# Only remove the terms governed by an explicit absence statement. Access
+# restrictions such as "不公开" and "未脱敏" are not evidence of absence.
+_SENSITIVE_EVIDENCE_TERMS = "|".join(
+    f"(?:{pattern.pattern})"
+    for name, pattern in EVIDENCE_PATTERNS
+    if RISK_BY_EVIDENCE[name] in {"L3 敏感", "L4 核心"}
+)
+_NEGATED_TERM = (
+    r"\s*(?:任何|实际的|真实的|个人的?|本人的?|自然人(?:的)?)?\s*"
+    rf"(?:{_SENSITIVE_EVIDENCE_TERMS}|联系方式|身份号码|个人信息|敏感信息)(?:号码?)?"
+)
+_ABSENT_EVIDENCE = re.compile(
+    r"(?P<double_negative>(?:并不是说|不是说|并不是|不是|并非|绝非|不得|不能|不可|不代表|不等于)\s*)?"
+    r"(?:(?:未|没有|不)(?:记录|包含|含有|含|保存|存储|存放|收集|采集|留存|展示|显示|录入)"
+    r"|(?:无需|无须|不需要)(?:提供|提交|填写|上传|出示))"
+    rf"{_NEGATED_TERM}(?:\s*(?:、|以及|和|及|或|与){_NEGATED_TERM})*"
+    r"(?=\s*(?:[，,。！？；;、.\n]|$|(?:但|却|仍|另有|并保留|并保存)))",
+    re.IGNORECASE,
+)
+
 
 class EngineUnavailable(RuntimeError):
     """Raised when the optional local binary cannot be started."""
 
 
 def _positive_evidence_text(text: str) -> str:
-    sentences = re.split(r"(?<=[。！？；\n])\s*", str(text or ""))
-    kept = []
-    for sentence in sentences:
-        for clause in re.split(r"[，,；;]\s*", sentence):
-            if re.search(
-                r"(未|不|没有|禁止|严禁|不得).{0,60}"
-                r"(身份证|手机号|电话|银行卡|密码|密钥|病历|联系人|"
-                r"联系方式|地址|住址|邮箱|薪资|绩效|个人信息|敏感信息)",
-                clause,
-            ):
-                continue
-            if clause.strip():
-                kept.append(clause)
-    return "\n".join(kept)
+    return _ABSENT_EVIDENCE.sub(
+        lambda match: match[0] if match["double_negative"] else " ",
+        str(text or ""),
+    )
 
 
 def extract_evidence(text: str) -> list[dict]:
@@ -333,7 +343,7 @@ class JevDecisionEngine:
                 f"- {item.get('label', '实体')}：{item.get('value', '已识别')}"
                 for item in entity_hints[:12]
             ]
-            entity_text = "UIE 已识别实体：\n" + "\n".join(entity_lines)
+            entity_text = "规则识别实体：\n" + "\n".join(entity_lines)
 
         chunk_results = []
         weighted = defaultdict(float)
@@ -416,7 +426,7 @@ class JevDecisionEngine:
             "model": "jevos-v5",
             "chunks": chunk_results,
             "evidence": evidence,
-            "uie_entities": entity_hints,
+            "entities": entity_hints,
             "examples_used": min(len(examples or []), 6),
             "risk_override": rule_override,
             "elapsed_ms": int((time.perf_counter() - started) * 1000),

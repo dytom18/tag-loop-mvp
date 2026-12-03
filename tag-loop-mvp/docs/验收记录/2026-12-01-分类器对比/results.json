@@ -1,0 +1,410 @@
+{
+  "audit": {
+    "training_rows": 400,
+    "training_templates": 25,
+    "review_rows": 1000,
+    "review_templates": 25,
+    "overlapping_review_templates": 25,
+    "holdout_rows": 56,
+    "holdout_templates": 56,
+    "holdout_template_overlap": 0,
+    "training_labels": {
+      "L1 公开": 102,
+      "L2 内部": 102,
+      "L3 敏感": 99,
+      "L4 核心": 97
+    },
+    "holdout_labels": {
+      "L1 公开": 14,
+      "L2 内部": 14,
+      "L3 敏感": 14,
+      "L4 核心": 14
+    }
+  },
+  "bge_health": {
+    "name": "BGE SetFit 适配器",
+    "available": true,
+    "running": true,
+    "base_model": "BAAI/bge-base-zh-v1.5",
+    "embedding_dim": 768,
+    "device": "cuda",
+    "ignored_domains": [],
+    "algorithm": "BGE-base + SetFit + calibrated LogisticRegression"
+  },
+  "environment": {
+    "python": "3.12.16",
+    "baseline_device": "CPU",
+    "numpy": "2.5.4"
+  },
+  "metrics": {
+    "template_overlapping_1000": {
+      "tfidf": {
+        "total": 1000,
+        "incorrect": 0,
+        "high_risk_total": 492,
+        "high_risk_missed_to_low": 0,
+        "high_risk_undergraded": 0,
+        "core_total": 244,
+        "core_undergraded": 0,
+        "low_confidence_055_margin008": 5,
+        "confusion": [
+          [
+            253,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            255,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            248,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            244
+          ]
+        ]
+      },
+      "online": {
+        "total": 1000,
+        "incorrect": 0,
+        "high_risk_total": 492,
+        "high_risk_missed_to_low": 0,
+        "high_risk_undergraded": 0,
+        "core_total": 244,
+        "core_undergraded": 0,
+        "low_confidence_055_margin008": 0,
+        "confusion": [
+          [
+            253,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            255,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            248,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            244
+          ]
+        ]
+      },
+      "bge_head": {
+        "total": 1000,
+        "incorrect": 5,
+        "high_risk_total": 492,
+        "high_risk_missed_to_low": 0,
+        "high_risk_undergraded": 0,
+        "core_total": 244,
+        "core_undergraded": 0,
+        "low_confidence_055_margin008": 1,
+        "confusion": [
+          [
+            253,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            255,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            243,
+            5
+          ],
+          [
+            0,
+            0,
+            0,
+            244
+          ]
+        ]
+      }
+    },
+    "independent_existing_56": {
+      "tfidf": {
+        "total": 56,
+        "incorrect": 6,
+        "high_risk_total": 28,
+        "high_risk_missed_to_low": 0,
+        "high_risk_undergraded": 0,
+        "core_total": 14,
+        "core_undergraded": 0,
+        "low_confidence_055_margin008": 7,
+        "confusion": [
+          [
+            12,
+            0,
+            2,
+            0
+          ],
+          [
+            0,
+            12,
+            1,
+            1
+          ],
+          [
+            0,
+            0,
+            12,
+            2
+          ],
+          [
+            0,
+            0,
+            0,
+            14
+          ]
+        ]
+      },
+      "online": {
+        "total": 56,
+        "incorrect": 22,
+        "high_risk_total": 28,
+        "high_risk_missed_to_low": 0,
+        "high_risk_undergraded": 8,
+        "core_total": 14,
+        "core_undergraded": 8,
+        "low_confidence_055_margin008": 8,
+        "confusion": [
+          [
+            7,
+            0,
+            7,
+            0
+          ],
+          [
+            0,
+            7,
+            7,
+            0
+          ],
+          [
+            0,
+            0,
+            14,
+            0
+          ],
+          [
+            0,
+            0,
+            8,
+            6
+          ]
+        ]
+      },
+      "bge_head": {
+        "total": 56,
+        "incorrect": 9,
+        "high_risk_total": 28,
+        "high_risk_missed_to_low": 2,
+        "high_risk_undergraded": 3,
+        "core_total": 14,
+        "core_undergraded": 1,
+        "low_confidence_055_margin008": 4,
+        "confusion": [
+          [
+            11,
+            0,
+            3,
+            0
+          ],
+          [
+            0,
+            11,
+            3,
+            0
+          ],
+          [
+            1,
+            1,
+            12,
+            0
+          ],
+          [
+            0,
+            0,
+            1,
+            13
+          ]
+        ]
+      }
+    },
+    "grouped_5fold": {
+      "tfidf": {
+        "total": 1000,
+        "incorrect": 58,
+        "high_risk_total": 492,
+        "high_risk_missed_to_low": 5,
+        "high_risk_undergraded": 5,
+        "core_total": 244,
+        "core_undergraded": 0,
+        "low_confidence_055_margin008": 21,
+        "confusion": [
+          [
+            206,
+            0,
+            0,
+            47
+          ],
+          [
+            0,
+            249,
+            0,
+            6
+          ],
+          [
+            5,
+            0,
+            243,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            244
+          ]
+        ]
+      },
+      "online": {
+        "total": 1000,
+        "incorrect": 272,
+        "high_risk_total": 492,
+        "high_risk_missed_to_low": 127,
+        "high_risk_undergraded": 208,
+        "core_total": 244,
+        "core_undergraded": 149,
+        "low_confidence_055_margin008": 88,
+        "confusion": [
+          [
+            212,
+            38,
+            0,
+            3
+          ],
+          [
+            0,
+            255,
+            0,
+            0
+          ],
+          [
+            4,
+            55,
+            166,
+            23
+          ],
+          [
+            2,
+            66,
+            81,
+            95
+          ]
+        ]
+      },
+      "bge_head": {
+        "total": 1000,
+        "incorrect": 117,
+        "high_risk_total": 492,
+        "high_risk_missed_to_low": 49,
+        "high_risk_undergraded": 99,
+        "core_total": 244,
+        "core_undergraded": 50,
+        "low_confidence_055_margin008": 134,
+        "confusion": [
+          [
+            253,
+            0,
+            0,
+            0
+          ],
+          [
+            6,
+            248,
+            0,
+            1
+          ],
+          [
+            49,
+            0,
+            188,
+            11
+          ],
+          [
+            0,
+            0,
+            50,
+            194
+          ]
+        ]
+      }
+    }
+  },
+  "fit_seconds_excluding_embedding": {
+    "tfidf": 0.09784149999904912,
+    "online": 0.023482700002205092,
+    "bge_head": 0.045669200000702403
+  },
+  "all_unique_embedding_seconds": 4.048958600000333,
+  "unique_embedded_texts": 1456,
+  "latency_warm_single": {
+    "tfidf": {
+      "calls": 168,
+      "median_ms": 1.1426000000938075,
+      "mean_ms": 1.206609523446137,
+      "p95_ms": 1.5429049994054367,
+      "sum_ms": 202.710399938951
+    },
+    "online": {
+      "calls": 168,
+      "median_ms": 2.556400000685244,
+      "mean_ms": 2.6380845238019814,
+      "p95_ms": 3.134694999607746,
+      "sum_ms": 443.1981999987329
+    },
+    "bge_head": {
+      "calls": 168,
+      "median_ms": 27.261799998086644,
+      "mean_ms": 25.301075595290882,
+      "p95_ms": 30.76520999911736,
+      "sum_ms": 4250.580700008868
+    }
+  },
+  "notes": [
+    "Independent set consists only of existing seed labeled samples. They are synthetic labels, not a company acceptance dataset.",
+    "Group split removes record IDs and replaces digits for grouping only. Model inputs retain original text. All templates are disjoint between train and test in each fold.",
+    "Incorrect counts are model/truth disagreements requiring a label correction if the stored truth is used. Actual human time was not measured.",
+    "No policy rules, risk fusion, JEV or Qwen are used in this classifier-only comparison. TF-IDF uses its existing choose_prediction risk threshold.",
+    "BGE is the existing frozen BGE-base-zh-v1.5 encoder with the repository calibrated logistic head, no fine-tuning or writing deployed domains.",
+    "Single-item BGE timing includes embedding HTTP round trip and local classification head; cached embedding scoring is not used for latency. All timing is warm, excludes service startup.",
+    "The same 400 training rows are used for the primary models. Online model uses repository fit_batch (one partial_fit) without retuning."
+  ]
+}

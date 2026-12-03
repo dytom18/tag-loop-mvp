@@ -8,11 +8,9 @@ if (-not (Test-Path -LiteralPath $python)) {
 
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
-$env:PPNLP_HOME = Join-Path $demoRoot ".paddlenlp_home"
-$env:HF_HOME = Join-Path $demoRoot ".paddlenlp_home"
 Push-Location $demoRoot
 try {
-    & $python -m src.app --port 4173
+    & $python -m src.app --port 4174
 } finally {
     Pop-Location
 }

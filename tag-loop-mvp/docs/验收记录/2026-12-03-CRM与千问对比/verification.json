@@ -1,0 +1,15 @@
+{
+  "predictions": 108,
+  "rounds": 3,
+  "all_expected_combinations_present": true,
+  "all_raw_results_verified": true,
+  "training_requests": 0,
+  "all_protected_files_unchanged": true,
+  "artifact_sha256": {
+    "measurements.json": "71be2baaaa7b382e098455542ebe0135f7da8dde23f54ce8a50c2cfa6731f476",
+    "dataset.json": "769f2a1a776f770fd34841095db195460ab70aaf9f222b679b23dd7c31559e82",
+    "summary.json": "66fc13c6a26ce8b0b8a97e04bb442d9e8c258a96a826794d218d42fe5794803a",
+    "逐条结果.csv": "d80dc5dd51c531f12e5690101a146e2efe519ead6e96947f674ac862fc6ea640",
+    "对比说明.txt": "5ea931723ee474d28d22e0557bbbc7074d20bd6206be59c567da6c0b246668dc"
+  }
+}

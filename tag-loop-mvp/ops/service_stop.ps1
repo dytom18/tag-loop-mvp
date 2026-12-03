@@ -9,7 +9,13 @@ function Get-TagLoopServiceSpecs {
             Name = "Tag Loop"
             Venv = ".venv"
             Marker = ".runtime.json"
-            Arguments = '^(?:-m\s+src\.app|(?:\.[\\/])?app\.py|"{0}"|{0})\s+--port\s+4173$' -f $legacyApp
+            Arguments = '^(?:-m\s+src\.app|(?:\.[\\/])?app\.py|"{0}"|{0})\s+--port\s+417[34]$' -f $legacyApp
+        }
+        frontend = @{
+            Name = "Vue frontend"
+            Venv = ".venv"
+            Marker = "data\frontend.runtime.json"
+            Arguments = '^-m\s+tools\.serve_frontend\s+--port\s+4173$'
         }
         bm25 = @{
             Name = "BM25"

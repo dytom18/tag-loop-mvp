@@ -1,0 +1,1057 @@
+{
+  "samples": 12,
+  "scorable": 11,
+  "heldout_samples": 6,
+  "csv_unique_samples": 6,
+  "original_csv_rows": 9,
+  "repeat_rounds": 3,
+  "qwen_model": "Qwen2.5-0.5B-Instruct original base; no LoRA loaded",
+  "qwen_load_seconds": 4.559828100002051,
+  "qwen_device": "cuda",
+  "qwen_dtype": "torch.bfloat16",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+  "health": {
+    "bge": {
+      "name": "BGE SetFit 适配器",
+      "available": true,
+      "running": true,
+      "base_model": "BAAI/bge-base-zh-v1.5",
+      "embedding_dim": 768,
+      "device": "cuda",
+      "domains": [
+        {
+          "domain": "CRM真实训练实验-20261130-172404",
+          "base_model": "BAAI/bge-base-zh-v1.5",
+          "embedding_dim": 768,
+          "classes": [
+            "L1 公开",
+            "L2 内部",
+            "L3 敏感"
+          ],
+          "samples_seen": 12,
+          "encoder_finetunes": 1,
+          "head_updates": 1,
+          "device": "cuda",
+          "updated_at": "2026-11-30T09:26:49+00:00"
+        }
+      ],
+      "ignored_domains": [],
+      "algorithm": "BGE-base + SetFit + calibrated LogisticRegression"
+    },
+    "jev": {
+      "status": "ready",
+      "model": "jevos-v5",
+      "model_files": {
+        "model.json": "8d1d4d40d23fc0d8fd4dcd8136b3d591c8de3c25a6df16e3668f65301cc42181",
+        "openvino_model.bin": "413b40a85163260e4cd9dfe278e5e068f343920bc9e08741d53659ca39fecb81",
+        "openvino_model.xml": "59b4dfdfa5f8ebfd8c400d8a8b464b34db2ea2038665e78a71361a6b532e1e79",
+        "tokenizer.gguf": "9e15e73e12c6fe6eb9af58d15f6dbc7a8563331947232d0b10158aa8e9832949"
+      },
+      "fingerprint": "d6c9958f24d8c5aa698625ae743cf93fadb22eba84ef7dde7580b7558e8bc94b",
+      "engine": {
+        "runtime": "openvino",
+        "version": "2026.4.0-22959-99c81491cc3-releases/2026/4",
+        "device": "cpu",
+        "model_dir": "..\\..\\model\\model",
+        "dynamic_quantization": 128,
+        "state_snapshots": {
+          "kept": 1,
+          "max": 16,
+          "tokens": 81,
+          "max_tokens": 8192,
+          "hits": 0,
+          "misses": 1,
+          "reused_tokens": 0,
+          "bytes": 2820096
+        },
+        "batched_requests": 0
+      }
+    }
+  },
+  "retrieval": "isolated SQLite keyword+dense index; same BGE encoder; no historical case rows",
+  "current_code_path": "existing create_app.analyze_review_target closure; no queue/persistence inside timings",
+  "diagnostic": "fusion_without_asset_rule bypasses only structured asset shortcut, not production configuration",
+  "timing": "warm, sequential, randomized/interleaved, tokenizer+inference+decode for Qwen; no model load/import/export/network browser time",
+  "methods": {
+    "current_batch": {
+      "heldout": {
+        "unique_scorable": 6,
+        "correct": 6,
+        "accuracy": 1.0,
+        "mean_ms": 1.0507611111986788,
+        "median_ms": 0.9781499993550824,
+        "p95_ms": 1.6273000001092441,
+        "mean_total_seconds": 0.006304566667192073,
+        "invalid_outputs": 0,
+        "engines": {
+          "asset-rule": 18
+        },
+        "unstable_ids": []
+      },
+      "csv": {
+        "unique_scorable": 5,
+        "correct": 5,
+        "accuracy": 1.0,
+        "mean_ms": 80.53644999967622,
+        "median_ms": 1.0421999995742226,
+        "p95_ms": 489.12319999726606,
+        "mean_total_seconds": 0.4832186999980574,
+        "invalid_outputs": 0,
+        "engines": {
+          "asset-rule": 15,
+          "fusion": 3
+        },
+        "unstable_ids": []
+      },
+      "all": {
+        "unique_scorable": 11,
+        "correct": 11,
+        "accuracy": 1.0,
+        "mean_ms": 40.79360555543745,
+        "median_ms": 0.9895499988488154,
+        "p95_ms": 477.91489999872283,
+        "mean_total_seconds": 0.4895232666652494,
+        "invalid_outputs": 0,
+        "engines": {
+          "asset-rule": 33,
+          "fusion": 3
+        },
+        "unstable_ids": []
+      }
+    },
+    "direct_qwen": {
+      "heldout": {
+        "unique_scorable": 6,
+        "correct": 4,
+        "accuracy": 0.6666666666666666,
+        "mean_ms": 69.03677222241338,
+        "median_ms": 67.9529500011995,
+        "p95_ms": 82.64779999808525,
+        "mean_total_seconds": 0.4142206333344802,
+        "invalid_outputs": 0,
+        "engines": {
+          "qwen": 18
+        },
+        "unstable_ids": []
+      },
+      "csv": {
+        "unique_scorable": 5,
+        "correct": 3,
+        "accuracy": 0.6,
+        "mean_ms": 69.38674444407096,
+        "median_ms": 67.26194999828294,
+        "p95_ms": 83.78059999813559,
+        "mean_total_seconds": 0.41632046666442574,
+        "invalid_outputs": 0,
+        "engines": {
+          "qwen": 18
+        },
+        "unstable_ids": []
+      },
+      "all": {
+        "unique_scorable": 11,
+        "correct": 7,
+        "accuracy": 0.6363636363636364,
+        "mean_ms": 69.21175833324216,
+        "median_ms": 67.38364999910118,
+        "p95_ms": 82.64779999808525,
+        "mean_total_seconds": 0.8305410999989059,
+        "invalid_outputs": 0,
+        "engines": {
+          "qwen": 36
+        },
+        "unstable_ids": []
+      }
+    },
+    "fusion_without_asset_rule": {
+      "heldout": {
+        "unique_scorable": 6,
+        "correct": 6,
+        "accuracy": 1.0,
+        "mean_ms": 500.0054055554857,
+        "median_ms": 487.4347000004491,
+        "p95_ms": 583.5130000014033,
+        "mean_total_seconds": 3.000032433332914,
+        "invalid_outputs": 0,
+        "engines": {
+          "fusion": 18
+        },
+        "unstable_ids": []
+      },
+      "csv": {
+        "unique_scorable": 5,
+        "correct": 5,
+        "accuracy": 1.0,
+        "mean_ms": 488.4790666662108,
+        "median_ms": 490.3957000005903,
+        "p95_ms": 559.7629999974743,
+        "mean_total_seconds": 2.930874399997265,
+        "invalid_outputs": 0,
+        "engines": {
+          "fusion": 18
+        },
+        "unstable_ids": []
+      },
+      "all": {
+        "unique_scorable": 11,
+        "correct": 11,
+        "accuracy": 1.0,
+        "mean_ms": 494.24223611084824,
+        "median_ms": 487.67085000145016,
+        "p95_ms": 568.8870999983919,
+        "mean_total_seconds": 5.930906833330179,
+        "invalid_outputs": 0,
+        "engines": {
+          "fusion": 36
+        },
+        "unstable_ids": []
+      }
+    }
+  },
+  "training_started": false,
+  "http_calls": [
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/embed"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:8017/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:8017/v1/systemone"
+    },
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:4182/health"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:4182/predict"
+    }
+  ],
+  "protection": {
+    "unchanged": true,
+    "changed": [],
+    "files": 80,
+    "business_counts_before": {
+      "records": 132,
+      "review_events": 236,
+      "model_runs": 1,
+      "knowledge_documents": 22,
+      "asset_batches": 20
+    },
+    "business_counts_after": {
+      "records": 132,
+      "review_events": 236,
+      "model_runs": 1,
+      "knowledge_documents": 22,
+      "asset_batches": 20
+    }
+  }
+}

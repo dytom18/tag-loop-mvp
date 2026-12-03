@@ -10,10 +10,17 @@ from pathlib import Path
 import random
 import threading
 from datetime import datetime, timezone
+from typing import Literal
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel
 import uvicorn
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile, ZIP_STORED
+from starlette.background import BackgroundTask
+
+from ..reason_learning import ReasonLearner, ReasonLearningError
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,6 +85,20 @@ class PredictRequest(BaseModel):
 
 class DeleteRequest(BaseModel):
     domain: str
+
+
+class ReasonTrainRequest(BaseModel):
+    domain: str
+    samples: list[dict]
+
+
+class ReasonGenerateRequest(BaseModel):
+    domain: str
+    evidence: dict
+
+
+class ReasonResetRequest(BaseModel):
+    confirm: Literal[True]
 
 
 class BGEAdapterService:
@@ -413,11 +434,77 @@ class BGEAdapterService:
 
 def create_app() -> FastAPI:
     service = BGEAdapterService()
+    reasons = ReasonLearner(
+        ROOT / "models" / "reason_models",
+        ROOT / "models" / "reason_base" / "Qwen2.5-0.5B-Instruct",
+    )
     app = FastAPI(title="Tag Loop BGE SetFit")
+
+    @app.exception_handler(ReasonLearningError)
+    async def reason_error(_request, error: ReasonLearningError):
+        return JSONResponse(
+            status_code=400,
+            content={"code": error.code, "error": str(error)},
+        )
 
     @app.get("/health")
     def health():
         return service.status()
+
+    @app.get('/models/export/status')
+    def model_export_status(domain: str):
+        from ..model_export import classification_export_status
+        from ..reason_export import reason_export_status
+        if not domain.strip() or len(domain) > 100:
+            raise HTTPException(400, '请选择知识库')
+        with service.lock:
+            classification = classification_export_status(MODEL_ROOT, domain.strip())
+        return {'classification': classification, 'reason': reason_export_status(
+            ROOT / 'models/reason_models', ROOT / 'models/reason_base/Qwen2.5-0.5B-Instruct', domain.strip())}
+
+    @app.get('/models/export')
+    def model_export(domain: str, model_version: str, rule_version: str, kind: str = 'classification'):
+        from ..model_export import classification_export_status, classification_model_path, validate_export_options
+        from ..reason_export import reason_export_status, build_reason_bundle
+        from tools.package_setfit import build_bundle
+        domain, rule_version = domain.strip(), rule_version.strip()
+        try:
+            validate_export_options(domain, kind, model_version, rule_version)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        temporary = TemporaryDirectory(prefix='tagloop-model-export-')
+        staging = Path(temporary.name)
+        try:
+            if kind == 'classification':
+                with service.lock:
+                    status = classification_export_status(MODEL_ROOT, domain)
+                    if not status['ready']:
+                        raise HTTPException(404, status['message'])
+                    build_bundle(classification_model_path(MODEL_ROOT, domain), staging / 'bundle',
+                                 version=model_version, rule_version=rule_version)
+            else:
+                model_root, base_root = ROOT / 'models/reason_models', ROOT / 'models/reason_base/Qwen2.5-0.5B-Instruct'
+                status = reason_export_status(model_root, base_root, domain)
+                if not status['portable']:
+                    raise HTTPException(404, status['message'])
+                build_reason_bundle(model_root, base_root, domain, staging / 'bundle',
+                                    version=model_version, rule_version=rule_version)
+            target = staging / f'tagloop-{kind}-{model_version}.zip'
+            with ZipFile(target, 'w', compression=ZIP_STORED) as archive:
+                for path in sorted((staging / 'bundle').rglob('*')):
+                    if path.is_file() or path.is_dir():
+                        archive.write(path, path.relative_to(staging / 'bundle').as_posix())
+            return FileResponse(target, media_type='application/zip', filename=target.name,
+                                headers={'Cache-Control': 'no-store'}, background=BackgroundTask(temporary.cleanup))
+        except HTTPException:
+            temporary.cleanup()
+            raise
+        except (OSError, ValueError) as exc:
+            temporary.cleanup()
+            raise HTTPException(400, str(exc)) from exc
+        except Exception:
+            temporary.cleanup()
+            raise
 
     @app.post("/embed")
     def embed(request: EmbedRequest):
@@ -440,6 +527,23 @@ def create_app() -> FastAPI:
     def delete_domain(request: DeleteRequest):
         service.delete(request.domain)
         return {"deleted": True}
+
+    @app.get("/reason/status")
+    def reason_status(domain: str):
+        return {"result": reasons.status(domain)}
+
+    @app.post("/reason/train")
+    def reason_train(request: ReasonTrainRequest):
+        return {"result": reasons.train(request.domain, request.samples)}
+
+    @app.post("/reason/generate")
+    def reason_generate(request: ReasonGenerateRequest):
+        return {"result": reasons.generate(request.domain, request.evidence)}
+
+    @app.post("/reason/reset")
+    def reason_reset(_request: ReasonResetRequest):
+        reasons.reset()
+        return {"result": True}
 
     return app
 

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import urllib.request
+from urllib.parse import urlencode
+from urllib.error import HTTPError
+from pathlib import Path
 
 import numpy as np
 
@@ -39,6 +42,26 @@ class HTTPBGEAdapter:
             return payload if payload.get("running") else None
         except Exception:
             return None
+
+    def export_status(self, domain: str) -> dict:
+        return self._request('/models/export/status?' + urlencode({'domain': domain}))
+
+    def download_export(self, domain: str, destination: Path, *, version: str, rule_version: str, kind: str = 'classification') -> None:
+        query = urlencode({'domain': domain, 'model_version': version, 'rule_version': rule_version, 'kind': kind})
+        request = urllib.request.Request(self.base_url + '/models/export?' + query, headers={'Accept': 'application/zip'})
+        try:
+            with urllib.request.urlopen(request, timeout=max(self.timeout, 600)) as response:
+                if 'application/zip' not in response.headers.get('Content-Type', ''):
+                    raise ValueError('模型服务没有返回有效的导出文件')
+                with destination.open('wb') as output:
+                    while chunk := response.read(1024 * 1024):
+                        output.write(chunk)
+        except HTTPError as exc:
+            try:
+                message = json.loads(exc.read(8192).decode('utf-8')).get('detail', '模型导出失败')
+            except (ValueError, UnicodeError):
+                message = '模型导出失败'
+            raise ValueError(str(message)) from exc
 
     def embed_texts(self, texts: list[str]) -> np.ndarray:
         payload = self._request("/embed", {"texts": texts})
@@ -106,7 +129,7 @@ class HTTPBGEAdapter:
         labels = {label for _, label in samples}
         if len(samples) < 4 or len(labels) < 2:
             raise ValueError(
-                "BGE SetFit 首次训练至少需要4条样本和2个不同标签"
+                "首次训练至少要 4 条不同内容，覆盖两种级别"
             )
         return self.fit_domain(domain, samples)
 

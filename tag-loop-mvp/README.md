@@ -1,279 +1,185 @@
-# 打标循环 MVP
+# 分级台
 
-面向企业数据分类分级的本地工作台。导入资产 CSV 后，系统在所选企业知识库中检索制度并给出分级建议，审核员确认或改判，再导出可按资产 ID 回填的结果。
+一个在本机运行的企业数据分类分级工作台。上传企业制度和数据清单后，系统给出建议，审核员确认，再导出结果回填。下次盘点时，符合条件的旧结论可以直接沿用。
 
-全部推理和训练都在本地完成，不调用云端大模型，不需要 API Key。
+把工具交给企业试用，或把经过验收的模型交给开发同事，按 [《交付与验收》](docs/交付与验收.md) 操作。
 
-## 项目目录
+**分类**回答「是什么」，比如电子邮箱。**分级**回答「应该怎样保护」，比如按企业制度定为 L3 敏感。推理和训练在本机运行，安装依赖和下载模型时需要联网。
 
-从项目根目录双击 [start.bat](start.bat) 启动工作台，用 [stop.bat](stop.bat) 停止主服务。企业演示可直接打开[演示讲稿](docs/enterprise-demo/演示讲稿.md)、[技术架构图](docs/enterprise-demo/技术架构图.png)和 [20 条样本 CSV](examples/manual_20261116/spot_check_20.csv)。
+## 快速开始
 
-| 目录 | 内容 |
+已配置环境的机器上，从项目根目录双击 [start.bat](start.bat)，服务和页面准备好后会自动打开 [分级台](http://127.0.0.1:4173/)。已经运行时会复用现有服务。自动化检查时可预先设置 `TAGLOOP_SKIP_BROWSER=true` 跳过打开浏览器。用 [stop.bat](stop.bat) 停止工作台及其脚本管理的 JEV、BM25、BGE 服务。新机器先看下面的「环境和启动」。
+
+交给操作人使用的单机试点包会自动启用试点模式，使用制度、JEV、本地规则检测、关键词检索和人工审核。审核保存后更新案例索引，模型训练入口留在开发环境。交付当前源码时使用新版本号生成 ZIP，并按 [交付步骤](docs/交付与验收.md) 用 `--check-source` 校验它与源码一致，再从该 ZIP 跑 CRM 验收。
+
+第一次使用，可以先看 [《分级台使用说明》](docs/分级台使用说明.md)。已经确认过几条数据，可以看 [《怎么训练本库模型》](docs/怎么训练模型.md)。[澄禾零售 CRM 演示](examples/retail-crm-demo/README.md) 提供制度、规则表、两期清单和实际下载的结果。第一期需要确认 4 条。第二期有 5 条，3 条沿用，只需处理新增的订单汇总和变更用途的客户邮箱。
+
+## 前后端开发与运行
+
+前端在 `frontend/`，后端接口在 `src/`。前端运行在 4173，通过代理请求 4174 的 Flask API。生产学习分类采用 BGE，旧 TF-IDF、Hashing 在线分类及旧基线评估 HTTP 入口已退役，返回 410。旧算法实现保留用于离线比较。上传预览、人工审核各自拆成组件与状态模块，目录说明见 [前端说明](frontend/README.md)。
+
+首次从源码运行，先使用 Node.js 20.19+ 或 22.12+ 构建前端。
+
+```powershell
+cd frontend
+npm ci
+npm run build
+cd ..
+.\start.bat
+```
+
+开发时在两个终端分别运行 `.\.venv\Scripts\python.exe -m src.app --port 4174` 和前端目录中的 `npm run dev`。交付包携带构建好的页面，`start.bat` 分别启动前端静态服务和 Flask API，操作人仍访问 http://127.0.0.1:4173/。
+
+## 从页面上怎么用
+
+日常入口只有一条连续流程：上传清单 → 分类分级与核对 → 保存并导出。模型训练单独管理；保存审核不会自动训练。全部核对并保存本期结果后才显示「导出最终结果」，提前下载只能得到当前进度。
+
+已有模型可在「模型训练」填写模型/制度版本后下载独立调用包，按包内说明在其他项目运行 Python 或 HTTP 推理。导出不启动训练、不包含业务数据库和训练样本，也不更改试点 ZIP。
+
+| 页面 | 可以做什么 |
 | --- | --- |
-| [src/](src/) | Flask 主应用、制度检索、分级与审核逻辑。独立的 BGE、BM25、Milvus 服务在 [src/services/](src/services/)。 |
-| [static/](static/) | 浏览器页面、交互脚本和样式。 |
-| [ops/](ops/) | 启停、环境安装、Milvus 部署脚本和 [Python 依赖清单](ops/requirements/)。 |
-| [tools/](tools/) | 样本生成与评分、性能测量、模型下载和迁移工具。 |
-| [examples/](examples/) | 手工测试包（含制度、CSV、核对答案），以及工作台自带的 [JSON 示例](examples/seed/)。 |
-| [docs/enterprise-demo/](docs/enterprise-demo/) | 技术架构图和企业演示讲稿。 |
-| [tests/](tests/) | 自动回归测试。 |
-| `data/`、`models/`、`vendor/jev/` | 业务数据库、按库训练的模型和本地推理引擎。UIE 权重位于 `.paddlenlp_home/`。 |
-| `logs/`、`tmp/` | 服务日志、临时测试和页面验证产物。 |
+| 分类分级 | 上传 Excel/CSV、核对列、生成建议、人工核对、保存本期结果和导出，都在同一流程完成。已有批次可以继续；单条试测收在折叠入口。 |
+| 模型训练 | 选择本库、导入历史样本、明确启动 BGE 或理由训练、导出已有模型调用包。进入页面不自动训练。 |
+| 企业制度 | 维护企业制度和规则。首次设置也可在分级流程中展开，不必跳页。 |
+| 规则设置 | 编辑全局判断原则和四级定义，查看并启用历史版本。各企业自己的规则表在「企业制度」维护。 |
 
-下面的命令均在项目根目录执行。
+### 1. 准备知识库和制度
 
-## 当前架构
+在「分类分级」上传区选已有知识库。有制度时显示「上传表格」，还没有制度时显示「添加制度」。第一次用，点「新建知识库」，填名称后点「继续添加制度」。页面内会展开制度设置；在制度表单里填标题、版本，粘贴正文或用「从 TXT 文件读取正文」选一个 UTF-8 文本文件，再点「保存制度」。
 
-```text
-浏览器
-  │ HTML / CSS / Vanilla JavaScript
-  ▼
-Flask 127.0.0.1:4173
-  ├── JEV HTTP 客户端 ──▶ jev.exe 127.0.0.1:8017
-  │                         └── jevos-v5 / OpenVINO INT8 / CPU
-  ├── UIE 实体抽取
-  │     └── uie-tiny / PaddlePaddle / CPU / 规则回退
-  ├── BGE SetFit 服务 127.0.0.1:4182
-  │     └── BGE-base-zh 768维 + SetFit + 校准分类头
-  ├── 知识库神经适配器
-  │     └── 每知识库独立 BGE SetFit 模型
-  ├── 融合裁决器
-  │     └── 模型投票 + 相似案例 + 风险证据 + 审核优先级
-  ├── RAG 知识检索
-  │     ├── BM25 服务 127.0.0.1:4180
-  │     └── Milvus 服务 127.0.0.1:4181
-  │           └── Milvus Lite / Standalone
-  ├── 兼容全局基线
-  │     └── char TF-IDF + Logistic Regression
-  └── SQLite
-        ├── records：文档、知识库归属与人工标签
-        ├── prompt_versions：提示词版本
-        ├── review_events：操作审计
-        ├── model_runs：批处理模型历史
-        ├── knowledge_documents：制度、模板和字段说明
-        └── vector_items：可替换本地向量索引
-```
+保存制度后，「分级规则」会列出草稿。已有制度也可以点「从制度生成规则草稿」。每条会列出制度原文、适用条件、级别、保护要求，并指出哪些条件系统无法核实。
 
-## 核心能力
+核对后勾选要用的草稿，填「新规则版本」，点「启用所选规则」。需要人工核对的草稿可以补齐匹配类别、共享范围和保护要求，启用后用于逐条检查。比如「经官网批准并公示」要由人核对凭证。匹配这类规则的资产会进入逐条检查，下期也会重新核对。原文没有唯一明确级别的条款会保留在草稿里供人查看。
 
-### 0. 检索增强判断
+制度中明确写成「类别：门店指标；共享范围：内部；级别：L2 内部；保护要求：核对访问权限。」的条款，可以按类别和共享范围直接匹配。勾选启用后，记录还须符合低风险等条件才能批量确认。
 
-知识库文档会按中文句子边界切片，并使用当前冻结编码器生成语义向量。
-检索时同时使用向量相似度和 SQLite FTS5 BM25 关键词排序，再通过 Reciprocal
-Rank Fusion 合并两路排名。中文在写入 FTS5 前使用 jieba 搜索模式分词，
-同时保留连续二元词和英文/数字标识符，兼顾正常词边界、两字字段名、
-词频、逆文档频率和长度归一化。所有检索强制按知识库隔离：
+已有人工整理的 CSV 规则表时，也可以填写版本后点「启用规则表」。CSV 规则按维护人填写的类别和共享范围匹配，条款中的其他前提需要维护人事先核实。启用所选草稿或上传规则表都会生成整份新版本，后续批次取当前版本。
 
-```text
-当前数据
-  ├── 稠密语义相似度
-  │     └── Milvus ANN / SQLite 精确检索回退
-  └── FTS5 BM25
-        └── 独立服务 :4180
-        ↓
-当前知识库内的制度文档和人工案例
-        ↓
-JEV / 神经适配器 / 融合裁决
-```
+### 2. 上传清单
 
-RAG 只提供案例和制度依据，不会绕过风险规则直接修改最终等级。所有检索结果保留
-文档版本、来源、建议标签和相似度。当前向量后端是 SQLite 本地实现，接口边界与
-Milvus/pgvector 一致，后续可以替换而不改业务代码。
+一行填一项资产，例如「客户联系邮箱」。在工作台点「上传表格」，可以直接选企业原来的 `.xlsx` 或 `.csv`：先核对工作表、表头行和列对应，再看缺项，最后确认导入。常见中文列名会自动对应，盘点期等整批相同的信息可以只填一次，原表非空值会保留。预览和取消都不会创建批次。
 
-### 1. 可解释的融合决策
+可以拿 [企业原表 Excel 示例](examples/retail-crm-demo/07-企业原表导入示例.xlsx) 练习，具体见 [《企业原表导入》](docs/企业原表导入.md)。也可以继续使用「下载资产清单模板」和 [CRM 第一期清单](examples/retail-crm-demo/03-第一期资产清单.csv)。
 
-“融合决策”会同时调用当前可用的 JEV 和知识库神经适配器，并结合：
+| 要做的事 | 用什么文件和入口 |
+| --- | --- |
+| 做分期盘点、保存本期结果、下期复审 | 用资产清单模板，填资产编号、脱敏描述、资产路径和盘点期。同一份文件的盘点期填相同的值。要判断下期能否沿用，还应填类别、用途、责任部门、共享范围和内容版本。 |
+| 这次只做批量分级和回填 | 仍从「企业批量分级」上传，可以用简版 `external_id,text,source`，其中来源选填。在预览里填写整批盘点期。缺少业务信息的记录进入逐条核对，确认后保存本期结果并下载。 |
+| 导入以前已有人工标签的样本 | 用「导入历史训练和审核数据」里的「导入 CSV」。有标签的行进入训练数据，空标签的行进入待审核。导入前先选择目标知识库。带标签样本保存后到「企业制度」训练本库 BGE 模型；未标注记录由后台任务分析。 |
 
-- 各模型判断及置信度；
-- 相似的人工审核案例；
-- 规则命中和 UIE 敏感实体；
-- 高危风险兜底和模型分歧。
+从「分类分级」选有制度的库后点「上传 Excel / CSV」。预览没有阻断错误后点确认，才进入对应批次生成建议。编号和描述缺失、编号重复等会阻止导入；资产路径、类别、用途、责任部门、共享范围或内容版本缺失会提示补充，可以先逐条核对，但不能批量确认或沿用上期。同一个知识库在相同口径下重复导入同一份规范化清单，会打开已有批次并保留审核进度。首页的「最近批次」会按进度显示「继续审核」「去保存本期结果」等入口。其他批次从「分类分级」的「继续已有的清单」或核对区批次下拉框打开。
 
-最终结果会给出裁决路径、模型票型、是否需要优先人工复核以及原因。单个模型因环境
-不可用时会被跳过并记录，不会拖垮整个分析请求。
+### 3. 审核建议
 
-审核队列按主动学习优先级排序：
+页面默认使用 L1 公开、L2 内部、L3 敏感、L4 核心四个级别。具体怎么定，以当前企业制度和业务用途为准。
 
-- `P0`：模型分歧大、置信度低或存在高风险证据冲突，立即复核；
-- `P1`：存在明显分歧或证据不足，优先复核；
-- `P2`：模型结论较稳定，常规复核。
+- **可批量确认**适合规则明确、风险较低、符合批量条件的记录。勾选记录或点「选择本页」，核对建议和制度依据，填「审核人」，再点「批量确认」。提交时系统会重新核对每条记录的资格，并分别保存审核历史。
+- **逐条检查**用来处理高风险、依据不足、信息缺失或有冲突的记录。核对当前建议，选最终级别。资产清单里的记录还要核对「最终类别」。批量分级的记录需要填写「审核人」，点「确认并保存」。
+- **改级别才必填理由。** 采纳建议，或者当前没有建议、由人首次定级时，「审核说明」可以留空。只改类别时，系统会自动记录改前、改后的值，在已确认记录和导出历史里都能查到。
+- 批次里有生成失败的记录时，可以点「重试失败记录」，也可以逐条手工定级。审核开始后可以点「下载当前进度」，其中待审记录的最终级别留空。
 
-人工审核可填写改判原因。采纳和改判都会更新当前知识库的神经适配器，审核备注会留存在事件审计中。
+审核人和本期结果确认人是现场填写的姓名。知识库用于区分企业的制度、案例和模型。正式审批、账号身份校验和访问权限由企业自己的系统负责。
 
-### 2. 提示词版本管理
+### 4. 看历史审核原因
 
-“策略设置”页面可以编辑和启用：
+单条分级结果和批次记录的建议下方都有「本库审核案例」。系统最多展示两条同一知识库里写过理由的已审核记录，优先查同一项资产的历史审核。每张卡片会显示旧级别、审核原因和审核人，并比较数据类别、业务用途、共享范围和责任部门。缺字段时显示「待核对」。
 
-- `instructions`：整体判断原则、最高风险规则和提示注入防护。
-- `criteria`：L1–L4 各级别定义。
-- 变更说明和版本历史。
+例如，CRM 客户邮箱原来用于「客服售后回访」，第二期改成「账号身份核验」。页面会列出用途变化，也会显示共享范围仍是「内部」。遇到这种变化，要按现行制度确认本次级别。「本库审核案例」提供的是参考，下一步仍由审核员确认。
 
-每次保存都会生成 `prompt-vN`。历史版本可以重新启用，相当于提示词回滚。
+旧理由在保存时进入审核记录，后台会更新案例索引。检索先根据数据描述找类似记录，再从数据库读出审核员写的原话。采纳建议时即使把理由留空，确认的级别也可以用于训练。想让一条记录出现在这组案例卡片中，可以留下一句以后能参考的理由。
 
-调用 JEV 时会自动读取当前启用版本：
+### 5. 保存结果、下载和处理下一期
 
-```text
-当前文本
-+ 当前启用的 instructions
-+ 当前启用的 criteria
-+ 自动检索到的相似人工案例
-+ UIE 识别到的实体
-→ JEV choice 判断
-```
+逐条的「确认并保存」保存当前一条；「保存本期结果」保存整批结果和确认人，供下载及下期对照。
 
-### 3. 知识库神经适配器
+1. 从新导入预览进入的清单（包括三列简表）全部确认后，填「本期结果确认人」，点「保存本期结果」。旧直接CSV接口创建的普通批次没有本期保存环节，确认后可直接下载。
+2. 保存后直接点「下载分级结果」，无需先完成安全检查登记。「已记录安全检查0/N条」不影响下载。在原系统核对权限、确认导出文件已脱敏等操作实际完成后，到批次页点「记录安全检查」，填写「谁做的」和「做了什么（可填工单号）」，点「保存检查记录」。重新下载时，文件里会带上这次检查。
+3. 回填时，用 `external_id` 对应原表，查看 `final_label`（最终级别）和资产清单的 `final_category`（最终类别）。导出还保留审核人、时间、制度引用和审核历史。用 Excel 打开带前导零的编号时，将编号列按文本导入。
+4. 下次盘点从已保存的批次点「上传下一期清单」。继续用同一个知识库，同一项资产保留相同的编号。系统对比最近一次保存的同编号记录。内容版本、描述、来源、其他资产信息和制度口径都一致的可以沿用，队列中会标「沿用上期」。新增、信息不完整或发生变化的资产需要确认。制度或规则在批次中途改变时，按新要求重新导入。
 
-默认使用独立 BGE-base-zh-v1.5 服务，为每个知识库训练独立 SetFit 适配器：
+「本库审核案例」会找到类似的历史记录供你参考。「沿用上期」会把符合条件的同一项资产的分级结果和安全检查记录带到这期。
 
-- BGE-base 输出 768 维中文语义向量，与 Milvus 默认维度保持一致。
-- SetFit 使用同类正例和异类负例微调当前知识库编码器。
-- 校准逻辑回归头输出 L1–L4 概率。
-- 置信度低于 55% 或最高两类 margin 小于 0.08 时自动转人工。
-- 首次训练会微调该知识库的 BGE 编码器；后续新审核默认重新训练校准头，
-  不会重复更新编码器权重。
-- 每个知识库保存独立模型、样本重放集和元数据。
+## 模型训练
 
-如果 BGE 服务不可用，系统回退到冻结 ERNIE 分类头：
+### 在页面上怎么训练
 
-```text
-新知识库或人工反馈
-  ↓
-冻结 ERNIE 编码为语义向量
-  ↓
-只更新该知识库的分类头与原型记忆
-  ↓
-保存 data/neural_adapters/<知识库哈希>.joblib
-  ↓
-其他知识库和基座模型保持不变
-```
+下面的训练步骤在开发环境进行。单机试点版使用已验收的分级流程，审核期间保持模型权重冻结。
 
-这套方式的优点：
+一步一步怎么操作，见 [《怎么训练本库模型》](docs/怎么训练模型.md)。
 
-- 新知识库不需要重训整个模型。
-- 业务 A 的学习不会覆盖业务 B。
-- 样本较少时由原型记忆兜底，样本增加后分类头参与判断。
-- 已提供 BGE-base 768 维 SetFit 主路径，后续可继续增加 LoRA。
+1. 先在「分类分级」确认数据，或在「模型训练」导入已有标签的历史样本。首次 BGE 训练需要至少 4 条不同描述，覆盖至少 2 种级别。
+2. 打开独立的「模型训练」，选对应的知识库，明确点「训练本库 BGE 模型」。
+3. 等任务完成，再刷新模型状态。进入页面和保存审核都不会启动训练。
+4. 回「分类分级」，展开「只想先试一条？」，用没有参加训练的新描述检查综合建议。
 
-人工审核后会自动更新当前知识库适配器；“微调知识库适配器”按钮会从该
-知识库全部已确认数据中找出尚未学习的样本，只编码和吸收新增部分。适配器
-保存样本哈希，因此重复点击不会重复编码整库，也不会重复训练相同样本；
-每个适配器还记录编码器 ID 和向量维度，编码器不匹配时拒绝加载。兼容的
-HashingVectorizer + SGD 分类器只在神经适配器暂不可用时作为单一路径回退，
-不会再与神经适配器同时更新。
+想演示前后变化，可以在训练前先测一条，训练后用同一条、同样的设置再测。要评估是否更准，用一批没有参与训练的数据比较。旧基线效果页已退役。正式验收采用固定的独立样本与人工确认结果比较。
 
-### 4. UIE 实体抽取
+### 系统学的是什么
 
-UIE 使用本地 `uie-tiny` 中文实体模型，抽取：
+| 内容 | 系统怎么用 |
+| --- | --- |
+| 数据描述 + 人工确认的级别 | 作为训练样本。已有正确标签的历史样本也可以加入。 |
+| 审核员写的理由 | 可按类似案例查看。手动训练理由模型时，也会用作模型的学习目标。 |
+| 企业制度原文和规则表 | 用于核对和引用企业的分级标准。要统一业务口径，在这里维护。 |
 
-- 姓名
-- 手机号
-- 身份证号
-- 地址
-- 电子邮箱
-- 银行卡号
-- 疾病
-- 密码或密钥
+本机 BGE 服务正常时，分级训练用 **BGE-base-zh-v1.5 和 SetFit** 把数据描述转成向量，再训练本库的逻辑回归分类头。模型保存在 `models/setfit/`，基座模型缓存位于 `models/bge/`。只有在训练页面明确启动更新时，已有适配器才会合并样本、重新计算向量并更新分类头；保存审核不会改动模型权重。
 
-抽取结果会脱敏后展示，并作为 JEV 的显式证据。身份证、银行卡、疾病、
-密码等实体可以触发高风险兜底。
+保存审核后，后台只更新历史案例检索索引。模型训练和理由训练是独立操作，需在「模型训练」明确启动。模型服务不可用时，审核结果仍可保存；检索可以回退到本地关键词方式。
+「更新搜索资料」用于重新整理制度文档和已审核案例的检索数据。当前库需要训练或更新时，用「训练本库 BGE 模型」。
 
-UIE 模型不可用或推理异常时，系统自动回退到本地正则规则，不会阻断主流程。
-模型加载和推理固定在一个专用工作线程中执行，避免 Flask 不同请求线程
-复用 Paddle 动态图时出现 `EagerParamBase` 推理错误。
-首次加载模型通常需要约 10 秒，后续请求使用内存中的模型。
+### 让模型学审核理由
 
-## 已实现
+同一个知识库至少有 3 条不同的记录写过人工审核理由后，在「模型训练」点「训练理由模型」。训练完成后，分析新文本或打开一条审核记录，点「生成审核理由建议」。页面会显示针对当前级别写的一段参考理由。级别、制度依据和人工审核说明由原流程决定。约定长期有效的分级条件仍应写进制度规则。用法见 [《怎么训练模型》](docs/怎么训练模型.md)。
 
-- 中文长文本输入和 L1–L4 分类分级。
-- JEV 本地 CPU 推理、概率输出和多片段概率汇总。
-- 超过 5200 字符按句子边界切片，片段间保留约 180 字符重叠。
-- 可版本化、启用、回滚的提示词管理。
-- 提示注入防护和否定表达说明。
-- 相似人工案例自动检索，并动态注入 JEV。
-- UIE 中文实体抽取和正则回退。
-- 每个知识库独立的冻结编码器神经适配器。
-- 每次人工确认后立即更新当前知识库分类头和原型记忆。
-- 字符 TF-IDF + 逻辑回归全局基线作为旧流程兼容与效果对比。
-- 固定验证集上的人工修正前后效果对比。
-- 多模型融合裁决、风险证据兜底和主动审核优先级。
-- 人工改判原因留痕，并进入 CSV 导出和审核事件。
-- 识别公开 `400/800` 企业服务热线，避免误当作个人手机号。
-- 知识库文档切片、语义检索与 FTS5 BM25 混合检索。
-- 人工审核案例自动进入 RAG 向量索引。
-- SQLite 持久化、审核事件和模型版本历史。
-- 中文示例数据、CSV 导入、快捷启动和停止。
+理由模型使用 **Qwen2.5-0.5B-Instruct**。训练时固定基础模型，只更新各库自己的少量 LoRA 参数。基础模型放在 `models/reason_base/Qwen2.5-0.5B-Instruct/`，各库训练文件保存在 `models/reason_models/`。下载完成后，训练和生成都在本机运行。
 
-## 启动
+## 表格字段和限制
 
-当前目录已经包含 `.venv`、`.venv-ml`、JEV、UIE、BGE 模型和示例数据。
+[资产清单示例](examples/retail-crm-demo/03-第一期资产清单.csv) · [规则表示例](examples/retail-crm-demo/02-企业规则.csv)
 
-[start.bat](start.bat)
+| 列名 | 要填什么 |
+| --- | --- |
+| `external_id`、`text`、`source` | 资产编号、脱敏业务描述、来源。批量分级要求编号在该批次内唯一，描述必填。 |
+| `asset_path`、`inventory_round` | 资产在原系统的位置和本次盘点期。新导入页面可整批补盘点期，缺资产路径时允许逐条核对，但不能批量确认或沿用下期。旧直接 CSV 接口仍要求两列同时提供。 |
+| `category`、`purpose`、`owner`、`sharing`、`revision` | 申报类别、业务用途、责任部门、共享范围和内容版本。用于判断应如何分级以及下期能否沿用。 |
+| `scan_category`、`scan_sample` | 已有扫描类别，或用于本机识别常见格式的授权样本。仅将识别出的类别用于后续分级和导出。 |
+| `label` | 历史训练数据的人工标签。使用「导入历史训练和审核数据」入口。 |
 
-也可以执行：
+历史样本也支持 `文本,标签,来源` 表头。资产清单和规则表建议直接使用页面下载的模板。支持 UTF-8（含 BOM）和 GB18030。资产或历史数据 CSV 每次最多 2,000 行，`text` 单行最多 100,000 字符，上传请求上限为 8 MiB。
+
+## 环境和启动
+
+在 Windows 上运行，下面的命令在项目根目录执行。已有对应环境时可以直接启动。
 
 ```powershell
-.\start.bat
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r .\ops\requirements\requirements.txt
 ```
 
-打开：
-
-```text
-http://127.0.0.1:4173/
-```
-
-直接打开规则设置页面：
-
-```text
-http://127.0.0.1:4173/?view=rules
-```
-
-停止服务：双击 `stop.bat`。
-
-标准启动会自动拉起独立 BM25 服务；如果 Milvus 服务尚未运行，自动回退到
-SQLite Dense 检索。使用本地 Milvus Lite：
+本地 JEV 程序和模型放在 `vendor/jev/`。下面的命令用于安装可选的 BGE 环境，并启动工作台。
 
 ```powershell
-.\ops\setup_milvus.ps1
-.\ops\start_milvus_lite.ps1
-.\start.bat
-```
-
-Milvus Lite 数据保存在 `data/milvus_lite/tagloop.db`。停止 Milvus Lite：
-
-```powershell
-.\ops\stop_milvus_lite.ps1
-```
-
-更大规模测试可安装 Docker 后启动 Milvus Standalone：
-
-```powershell
-.\ops\start_milvus.ps1
-```
-
-检索服务端口：
-
-```text
-4173  Flask 主应用
-4180  独立 FTS5 BM25 服务
-4181  Milvus HTTP 检索服务
-19530 Milvus Standalone gRPC（Docker 模式）
-8017  JEV
-```
-
-## UIE 环境
-
-当前机器已完成安装。新机器需要分别安装 UIE 和 BGE：
-
-```powershell
-.\ops\setup_uie.ps1
 .\ops\setup_bge.ps1
+.\start.bat
 ```
 
-`ops/setup_bge.ps1` 创建独立的 `.venv-ml`，安装 PyTorch CUDA、SetFit、
-Sentence Transformers，并准备 BGE-base-zh-v1.5。`ops/start.ps1` 会自动启动
-BGE 服务；模型不存在时会通过 hf-mirror 下载。
+[BGE 安装脚本](ops/setup_bge.ps1) 使用独立的 `.venv-ml` 环境，安装 PyTorch 和 SetFit。启动 BGE 服务时会读取本地模型缓存，缺少模型时下载。
 
-从旧 512 维 BGE-small 模型升级时，先启动 BGE 服务，再执行：
+要使用理由模型，在装好 BGE 环境后，运行 [理由模型下载脚本](ops/setup_reason_model.ps1) `.\ops\setup_reason_model.ps1`，初次下载约 1 GB。
+
+| 端口 | 服务 |
+| --- | --- |
+| 4173 | Vue 页面及 API 代理 |
+| 4174 | Flask 业务接口 |
+| 8017 | JEV 本机推理 |
+| 4180 | BM25 关键词检索 |
+| 4181 | 可选 Milvus 向量检索 HTTP 服务 |
+| 4182 | BGE 向量、SetFit 训练和理由模型 |
+| 19530 | Milvus Standalone 的 Docker 端口 |
+
+标准启动会尝试启动 BM25、JEV 和已配置好的 BGE、Milvus Lite。Milvus 不可用时，向量检索可回退到 SQLite。需要本地 Milvus Lite 时用 [安装脚本](ops/setup_milvus.ps1) 和 [启动脚本](ops/start_milvus_lite.ps1)。数据默认保存在 `data/milvus_lite/tagloop.db`，用 [stop_milvus_lite.ps1](ops/stop_milvus_lite.ps1) 停止。Docker 版用 [start_milvus.ps1](ops/start_milvus.ps1) 和 [stop_milvus.ps1](ops/stop_milvus.ps1)。
+
+从旧的 512 维 BGE-small 迁移时，先启动 BGE 服务，再运行下面的命令重建适配器和检索索引。
 
 ```powershell
 .\.venv-ml\Scripts\python.exe -m tools.migrate_bge_768
@@ -283,154 +189,99 @@ Invoke-RestMethod -Method Post `
   -Body "{}"
 ```
 
-迁移脚本会使用原有 `samples.json` 重建每个知识库的 768 维 SetFit 模型，
-并把旧模型保存在 `models/setfit-legacy-512/`，便于回滚。
+旧模型备份位于 `models/setfit-legacy-512/`。
 
-该脚本会安装 PaddlePaddle、PaddleNLP 和 UIE 运行所需依赖，并下载约
-288 MiB 的 `uie-tiny` 权重。模型保存在 `.paddlenlp_home/`，不会上传到云端。
+## 技术和代码位置
 
-如果 BGE 安装失败，系统回退到 UIE 内部 ERNIE 分类头；如果 UIE 也失败，
-仍可使用 JEV、兼容分类器和规则回退。
+| 模块 | 做什么 | 文件位置 |
+| --- | --- | --- |
+| 工作台 | Vue 3 组件实现页面和交互，Vite 开发与构建。 | [frontend/](frontend/) |
+| 主应用 | Flask 接口和后台任务。SQLite 里保存清单、制度、审核记录和模型历史。 | [src/app.py](src/app.py)，数据库 `data/tagloop.sqlite3` |
+| 资产盘点 | 匹配制度规则、保存本期结果、记录安全检查、复用上期结论、比较历史条件。 | [src/asset_governance.py](src/asset_governance.py) |
+| 本地判断 | JEV 在 CPU 上运行，长文本分段处理。融合模块结合模型意见、案例和风险证据给出建议。 | [src/local_engine.py](src/local_engine.py)、[src/fusion.py](src/fusion.py) |
+| 敏感信息识别 | 自动使用格式规则识别手机号、身份证号、邮箱等，并结合敏感关键词提供风险线索。 | [src/sensitive_rules.py](src/sensitive_rules.py)、[src/local_engine.py](src/local_engine.py) |
+| 制度和案例检索 | BGE 找语义相近的内容，FTS5 BM25 找关键词，再用 RRF 合并结果。检索按知识库隔离。 | [src/retrieval.py](src/retrieval.py)、[src/services/](src/services/) |
+| 模型训练 | BGE 语义编码与本库分类头训练。 | [BGE 服务](src/services/bge_service.py)、[BGE 客户端](src/bge_adapter.py)、[本地适配器](src/neural_learning.py) |
+| 理由模型 | 读取本库人工审核理由，训练独立 LoRA 权重，根据当前记录和级别生成参考理由。 | [训练和生成](src/reason_learning.py)、[主应用客户端](src/reason_client.py) |
+| 启停和依赖 | 启停服务、安装环境、运行 Milvus。 | [ops/](ops/)、[依赖清单](ops/requirements/) |
+| 示例和验证 | CRM 两期演示、批量样本、自动回归和性能工具。 | [examples/](examples/)、[tests/](tests/)、[tools/](tools/) |
 
-## 页面使用流程
+另见 [企业演示讲稿](docs/enterprise-demo/演示讲稿.md) 和 [技术架构图](docs/enterprise-demo/技术架构图.png)。
 
-前端按用户任务分为五个工作区：
-
-1. **工作台**：新建单篇分级、导入 CSV、查看当前待办和知识库状态。
-2. **人工审核**：服务端分页加载记录，确认或改判等级，查看证据与相似案例。
-3. **知识与模型**：管理当前知识库的制度文档，启动知识库模型更新和索引重建。
-4. **评估与发布**：查看人工反馈前后的固定验证集指标。
-5. **规则设置**：编辑四级定义和判断原则，启用或回滚规则版本。
-
-训练、索引重建和效果计算通过后台任务执行，页面可立即返回。
-`/api/state` 默认不再携带全部审核记录；审核队列使用 `/api/records` 分页读取。
-
-### 企业 CSV 批次
-
-1. 打开「工作台」顶部的「企业批量分级」，填写知识库名称并点「去准备制度」。在下一页添加制度并填写版本。
-2. 制度就绪后，下载导入模板，填写唯一的资产 ID（`external_id`）、待分级文本（`text`）和可选来源（`source`）。点「上传待分级 CSV」，系统会打开该批次的审核页。同一知识库重复提交相同清单会复用批次。
-3. 在「人工审核」选择批次。系统显示建议、检索到的制度片段和人工复核提示。处理失败或服务重启后，可用「继续生成建议」处理剩余行。定级时填写审核人，改判和手工定级需填写理由。
-4. 全部确认后点「导出最终结果」，用 `external_id` 回填台账。审核中可以「导出当前进度」。未确认行的 `final_label` 留空。批次文件包含审核人、时间、理由、制度引用和审核历史。用 Excel 导入时，将资产 ID 列指定为文本，以保留前导零。
-
-审核人是试点现场填写的姓名，本机 MVP 不验证账号身份。
-
-## 手动大量数据测试
-
-当前工作区已生成 `examples/manual_20261116/`：
-
-- `spot_check_20.csv`：20 条快速验证数据。
-- `review.csv`：1000 条待人工审核数据。
-- `training.csv`：400 条带标签训练数据。
-- `knowledge_docs.json`：8 篇分类制度。
-- `manifest.json`：标准答案。
-
-测试知识库为 `手动测试知识库_manual_20261116`。数据包已加载到当前应用，
-后续也可以重新生成：
-
-```powershell
-.\.venv\Scripts\python.exe -m tools.manual_test_kit generate `
-  --review-count 1000 `
-  --train-count 400
-```
-
-人工审核后自动评分：
-
-```powershell
-.\.venv\Scripts\python.exe -m tools.manual_test_kit score `
-  --run-dir .\examples\manual_20261116
-```
-
-## CSV 格式
-
-```csv
-text,label,source
-"employee.mobile VARCHAR(20) 员工手机号",L3 敏感,hr.employee
-"health.diagnosis VARCHAR(500) 医疗诊断",L4 核心,clinical.record
-"catalog.public_price DECIMAL 公开商品价格",L1 公开,governance.catalog
-```
-
-也支持中文表头：`文本,标签,来源`。单行最多 100000 字符，单次最多 2000 行，
-文件上限 8 MB，编码支持 UTF-8 和 GB18030。
-
-## 关键文件
-
-- `src/app.py`：Flask API、SQLite、提示词、审核、重训和效果对比。
-- `src/fusion.py`：多模型融合、案例支持和审核优先级计算。
-- `src/local_engine.py`：JEV 启停、长文本切片、提示词和概率汇总。
-- `src/entity_extractor.py`：UIE 懒加载、实体抽取和规则回退。
-- `src/online_learning.py`：旧知识库兼容的增量 SGD 学习器。
-- `src/neural_learning.py`：冻结 ERNIE 编码、知识库隔离分类头和原型记忆。
-- `src/retrieval.py`：RAG 文档切片、向量索引、混合检索和可替换后端接口。
-- `src/services/bm25_service.py`：独立 FTS5 BM25 HTTP 服务。
-- `src/services/milvus_service.py`：独立 Milvus Dense 检索 HTTP 服务。
-- `src/services/bge_service.py`：BGE 向量化和每知识库 SetFit 微调服务。
-- `src/bge_adapter.py`：主应用使用的 BGE/SetFit HTTP 客户端。
-- `tools/benchmark_retrieval.py`：SQLite、BM25、Milvus 延迟基准。
-- `ops/start_milvus_lite.ps1`：Windows 本地 Milvus Lite 启动。
-- `ops/docker-compose.milvus.yml`：Milvus Standalone 测试编排。
-- `static/index.html`、`static/app.js`、`static/styles.css`：任务导向前端。
-- `tools/download_uie_model.py`：下载 UIE 模型资源。
-- `ops/setup_uie.ps1`：安装 UIE 可选环境。
-- `vendor/jev/`：JEV 程序、OpenVINO 和 `jevos-v5` 模型。
-
-## API
+### 常用接口
 
 ```text
 POST /api/documents/analyze
 POST /api/suggest
+POST /api/import
 GET  /api/state
 GET  /api/records
 GET  /api/records/<id>
+POST /api/records/<id>/review
+GET  /api/records/<id>/similar?limit=2&with_reason=1
+GET  /api/batches
+POST /api/batches
+POST /api/batches/<id>/retry
+POST /api/batches/<id>/bulk-review
+POST /api/batches/<id>/publish
+POST /api/batches/<id>/protection/<record-id>
+GET  /api/batches/<id>/export.csv
+GET  /api/templates/asset-inventory.csv
+GET  /api/templates/asset-rules.csv
+GET  /api/governance/rules
+POST /api/governance/rules
+GET  /api/governance/rule-drafts
+POST /api/governance/rule-drafts
+GET  /api/knowledge/documents
+POST /api/knowledge/documents
 GET  /api/tasks
 GET  /api/tasks/<task-id>
 POST /api/tasks/train-adapter
 POST /api/tasks/reindex
-POST /api/tasks/sync-indexes
-POST /api/tasks/train-baseline
-POST /api/tasks/human-tuning
-GET  /api/prompts
-POST /api/prompts
-POST /api/prompts/<id>/activate
-GET  /api/entities/status
-POST /api/entities/extract
-POST /api/records/<id>/entities
-POST /api/records/<id>/reanalyze
-POST /api/records/<id>/review
-GET  /api/neural/status
-POST /api/neural/adapt
-GET  /api/knowledge/status
-GET  /api/knowledge/documents
-POST /api/knowledge/documents
-DELETE /api/knowledge/documents/<id>
-POST /api/knowledge/search
-POST /api/knowledge/reindex-cases
-POST /api/knowledge/sync-indexes
-POST /api/knowledge/reindex-all
-POST /api/train
-GET  /api/experiments/human-tuning
 ```
 
-## 边界
+`/api/state` 主要返回汇总状态，审核队列通过 `/api/records` 分页读取。
 
-- 这是单机 MVP，没有账号、多租户、审批和权限隔离。
-- JEV 权重保持冻结；BGE 编码器按知识库独立微调，后续人工审核默认更新分类头。
-- UIE 只扫描与敏感关键词相关的候选窗口，极长文本可能截断部分窗口。
-- 当前验证集很小，效果对比只用于验证机制，不代表生产准确率。
-- 正式上线还需要生产数据库接入、双人复核、灰度、回滚和模型漂移监控。
+要维护制度、规则版本或底层索引时，可用以下接口。
+
+```text
+GET    /api/prompts
+POST   /api/prompts
+POST   /api/prompts/<id>/activate
+POST   /api/records/<id>/reanalyze
+GET    /api/neural/status
+POST   /api/neural/adapt
+GET    /api/knowledge/status
+DELETE /api/knowledge/documents/<id>
+POST   /api/knowledge/search
+POST   /api/knowledge/reindex-cases
+POST   /api/knowledge/sync-indexes
+POST   /api/knowledge/reindex-all
+POST   /api/tasks/sync-indexes
+POST   /api/train
+```
 
 ## 测试
+
+运行下面的命令可以执行全部回归测试。
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-启动工作台后，用内置 20 条样本演练导入、按制度生成建议、审核及导出。该工具使用本机 JEV 与 BGE 做推理，测试记录、审核反馈和索引写入临时目录。
+本机 JEV 和 BGE 启动后，可以用现成的 20 条样本测试导入、建议、审核和导出。测试数据和索引写入临时目录。
 
 ```powershell
 .\.venv\Scripts\python.exe -m tools.policy_pilot_smoke
 ```
 
-混合检索大规模基准：
+[手动测试包](examples/manual_20261116/README.md) 有 20 条快速核对数据、1,000 条待审核数据、400 条带标签数据和 8 篇示例制度。按其中的步骤加载到当前工作台并评分。
+
+前端回归在 `frontend/` 运行 `npm test`。浏览器完整验收使用 `node tools/browser_vue_smoke.js --url http://127.0.0.1:4173 --output <新的输出目录>`，请指向隔离测试库。
+
+当前流程与原始千问直接分级的 CRM 对比，见 [测试说明](docs/验收记录/2026-12-03-CRM与千问对比/对比说明.txt) 和 [逐条结果](docs/验收记录/2026-12-03-CRM与千问对比/逐条结果.csv)。6 条未参训演示样本上，当前流程判对 6 条，原始 Qwen2.5-0.5B-Instruct 判对 4 条。规则路径、综合判断和千问分别计时；小样本结果不能当成真实企业准确率。完整提示词与原始输出也保存在同目录，本次没有训练。
+
+下面的命令测试检索性能。
 
 ```powershell
 .\.venv\Scripts\python.exe -m tools.benchmark_retrieval `
@@ -441,16 +292,4 @@ GET  /api/experiments/human-tuning
   --milvus-url http://127.0.0.1:4181
 ```
 
-脚本使用独立的临时知识库，输出写入耗时、平均延迟、P50、P95、最大延迟和
-平均返回数量，并在完成后清理远程测试数据。
-
-只运行真实 UIE 模型冒烟测试：
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_uie_real_model.py" -v
-```
-
-冒烟测试会从两个不同调用线程执行真实模型推理，要求结果来源必须为
-`uie-tiny`、身份证实体仍为脱敏值，并验证冻结 ERNIE 编码器输出的
-归一化语义向量。模型文件不存在时测试会跳过；只要模型已安装但加载或
-推理失败，测试就会失败，规则回退不能视为通过。
+规则检测、BGE 不可用时的关键词检索和已移除接口由回归测试覆盖。
