@@ -2,6 +2,7 @@ export async function request(path, options = {}) {
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (data.code === 'backend_unavailable') window.dispatchEvent(new Event('tagloop:backend-unreachable'));
     const error = new Error(data.error || `请求失败（${response.status}）`);
     error.payload = data;
     throw error;

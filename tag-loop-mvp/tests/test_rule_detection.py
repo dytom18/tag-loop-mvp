@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from tests.http_client import APIClient
 from src.app import TagStore, create_app
 from tests.test_app import FakeJevEngine
 
@@ -14,26 +15,26 @@ class RuleDetectionTests(unittest.TestCase):
             root = Path(folder)
             store = TagStore(root / "test.sqlite3", root / "model.joblib")
             with patch.dict(os.environ, {"TAGLOOP_BGE_URL": "", "TAGLOOP_PILOT": "0"}):
-                client = create_app(store, jev_engine=FakeJevEngine()).test_client()
+                client = APIClient(create_app(store, jev_engine=FakeJevEngine()))
             self.assertEqual(client.get("/api/entities/status").status_code, 404)
             self.assertEqual(client.post("/api/entities/extract", json={"text": "测试"}).status_code, 404)
             self.assertEqual(client.post("/api/records/1/entities").status_code, 404)
-            self.assertFalse(any("/entities" in rule.rule for rule in client.application.url_map.iter_rules()))
-            self.assertNotIn("uie", client.get("/api/state").json["engines"])
+            self.assertFalse(any("/entities" in route.path for route in client.app.routes))
+            self.assertNotIn("uie", client.get("/api/state").json()["engines"])
 
     def test_missing_bge_uses_keyword_search_and_rules(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             store = TagStore(root / "test.sqlite3", root / "model.joblib")
             with patch.dict(os.environ, {"TAGLOOP_BGE_URL": "", "TAGLOOP_PILOT": "0"}):
-                client = create_app(store, jev_engine=FakeJevEngine()).test_client()
-            state = client.get("/api/state").json
+                client = APIClient(create_app(store, jev_engine=FakeJevEngine()))
+            state = client.get("/api/state").json()
             self.assertEqual(state["engines"]["rag"]["encoder_id"], "keyword-only")
             result = client.post("/api/documents/analyze", json={
                 "text": "合同联系人手机号13800138000", "engine": "jev",
             })
             self.assertEqual(result.status_code, 200)
-            prediction = result.json["result"]["prediction"]
+            prediction = result.json()["result"]["prediction"]
             self.assertNotIn("uie", prediction)
             self.assertNotIn("uie_entities", prediction)
             self.assertIn("手机号", {item["label"] for item in prediction["entities"]})
@@ -46,7 +47,7 @@ class RuleDetectionTests(unittest.TestCase):
             with patch.dict(os.environ, {"TAGLOOP_BGE_URL": "http://127.0.0.1:1", "TAGLOOP_PILOT": "0"}), patch(
                 "src.app.HTTPBGEAdapter.health", return_value=None,
             ):
-                client = create_app(store, jev_engine=FakeJevEngine()).test_client()
+                client = APIClient(create_app(store, jev_engine=FakeJevEngine()))
             for kb in ("企业甲", "企业乙"):
                 response = client.post("/api/knowledge/documents", json={
                     "knowledge_base": kb, "title": kb + "制度", "version": "v1",
@@ -57,7 +58,7 @@ class RuleDetectionTests(unittest.TestCase):
                 "knowledge_base": "企业甲", "text": "手机号13800138000", "engine": "jev",
             })
             self.assertEqual(response.status_code, 200)
-            rag = response.json["result"]["prediction"]["rag"]
+            rag = response.json()["result"]["prediction"]["rag"]
             self.assertEqual(rag["knowledge_base"], "企业甲")
             self.assertGreater(rag["policy_count"], 0)
             self.assertTrue(all(item["metadata"]["title"] == "企业甲制度" for item in rag["items"]))

@@ -13,8 +13,9 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "RELEASE-MANIFEST.json"
 VERSION_PATTERN = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?"
-# List each distributable file so operator data cannot follow a directory copy.
-FILES = """
+RELEASE_FORMAT = 3
+# Keep the previous Vue inventory fixed so its existing archives can be verified.
+LEGACY_VUE_FILES = """
 README.md
 start.bat
 stop.bat
@@ -89,6 +90,7 @@ frontend/package-lock.json
 frontend/package.json
 frontend/src/App.vue
 frontend/src/api/client.js
+frontend/src/components/BgeServiceStart.vue
 frontend/src/components/ImportPreviewDialog.vue
 frontend/src/components/RecordEvidence.vue
 frontend/src/components/ReviewDetail.vue
@@ -113,6 +115,50 @@ tools/manual_test_kit.py
 tools/migrate_bge_768.py
 """.split()
 
+# Historical static UI inventories shipped before the Vue migration.
+LEGACY_STATIC_FILES = ({path for path in LEGACY_VUE_FILES if not path.startswith('frontend/')} - {
+    'docs/企业原表导入.md', 'examples/retail-crm-demo/07-企业原表导入示例.xlsx',
+    'src/table_import.py', 'tools/serve_frontend.py',
+}) | {'static/app.js', 'static/index.html', 'static/styles.css'}
+LEGACY_UIE_FILES = (LEGACY_STATIC_FILES - {'src/sensitive_rules.py'}) | {
+    'ops/requirements/requirements-uie.txt', 'ops/setup_uie.ps1',
+    'src/entity_extractor.py', 'tools/download_uie_model.py',
+}
+
+# Keep the pre-FastAPI inventory fixed for verification of format 2 archives.
+LEGACY_V2_FILES = LEGACY_VUE_FILES + """
+docs/工程结构与修改验证.md
+docs/完整版免安装包验收记录.md
+docs/验收记录/2026-12-03-CRM与千问对比/dataset.json
+docs/验收记录/2026-12-03-CRM与千问对比/measurements.json
+docs/验收记录/2026-12-03-CRM与千问对比/qwen-prompts.json
+docs/验收记录/2026-12-03-CRM与千问对比/summary.json
+docs/验收记录/2026-12-03-CRM与千问对比/verification.json
+docs/验收记录/2026-12-03-CRM与千问对比/对比说明.txt
+docs/验收记录/2026-12-03-CRM与千问对比/逐条结果.csv
+frontend/src/views/ClassificationView.vue
+frontend/src/views/TrainingView.vue
+src/background_tasks.py
+src/model_export.py
+src/reason_export.py
+""".split()
+
+# List each distributable file so operator data cannot follow a directory copy.
+FASTAPI_FILES = LEGACY_V2_FILES + ["src/http_support.py"]
+EXPERIMENT_FILES = FASTAPI_FILES + ["frontend/src/views/EnterpriseExperimentView.vue"]
+INVESTIGATION_FILES = EXPERIMENT_FILES + [
+    "src/investigation.py", "src/services/tool_planner.py",
+    "frontend/src/components/InvestigationPanel.vue",
+    "frontend/src/components/Icon.vue", "frontend/src/components/UploadArt.vue",
+]
+EVIDENCE_FILES = INVESTIGATION_FILES + ["src/investigation_evidence.py"]
+INVENTORY_FILES = EVIDENCE_FILES + [
+    "src/field_inventory.py", "frontend/src/components/FieldInventory.vue",
+    "examples/retail-crm-demo/08-数据库字段清单示例.xlsx",
+]
+AGENT_FILES = INVENTORY_FILES + ["src/batch_agent.py", "frontend/src/components/BatchAgent.vue"]
+FILES = AGENT_FILES + ["src/investigation_graph.py"]
+
 
 def _info(data: bytes) -> dict:
     return {"bytes": len(data), "sha256": sha256(data).hexdigest()}
@@ -127,14 +173,23 @@ def _write(archive: ZipFile, path: str, data: bytes) -> None:
 def _manifest(data: dict) -> dict:
     if (
         not isinstance(data, dict)
-        or data.get("format") != 1
         or not isinstance(data.get("version"), str)
         or not re.fullmatch(VERSION_PATTERN, data["version"])
         or not isinstance(data.get("files"), dict)
-        or set(data["files"]) != set(FILES)
     ):
         raise ValueError("Invalid release inventory or version")
-    return data
+    names = set(data["files"])
+    release_format = data.get("format")
+    if release_format == RELEASE_FORMAT and names in (
+        set(FILES), set(AGENT_FILES), set(INVENTORY_FILES), set(EVIDENCE_FILES),
+        set(INVESTIGATION_FILES), set(EXPERIMENT_FILES), set(FASTAPI_FILES)
+    ):
+        return data
+    if release_format == 2 and names == set(LEGACY_V2_FILES):
+        return data
+    if release_format == 1 and names in (set(LEGACY_VUE_FILES), LEGACY_STATIC_FILES, LEGACY_UIE_FILES):
+        return data
+    raise ValueError("Invalid release inventory or version")
 
 
 def _read_file(root: Path, rel: str) -> bytes:
@@ -151,7 +206,7 @@ def build_release(source: Path, output: Path, version: str) -> dict:
         raise FileExistsError(output)
     root = source.resolve()
     payload = {path: _read_file(root, path) for path in sorted(FILES)}
-    manifest = {"format": 1, "version": version, "files": {k: _info(v) for k, v in payload.items()}}
+    manifest = {"format": RELEASE_FORMAT, "version": version, "files": {k: _info(v) for k, v in payload.items()}}
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         for path, data in payload.items():
@@ -166,11 +221,13 @@ def build_release(source: Path, output: Path, version: str) -> dict:
 def verify_archive(path: Path) -> dict:
     with ZipFile(path) as archive:
         names = archive.namelist()
-        if len(names) != len(set(names)) or set(names) != {*FILES, MANIFEST}:
+        if len(names) != len(set(names)) or MANIFEST not in names:
             raise ValueError("ZIP inventory does not match the release allowlist")
         if any(stat.S_ISLNK(info.external_attr >> 16) for info in archive.infolist()):
             raise ValueError("ZIP inventory contains a link")
         manifest = _manifest(json.loads(archive.read(MANIFEST)))
+        if set(names) != {*manifest["files"], MANIFEST}:
+            raise ValueError("ZIP inventory does not match the release allowlist")
         for name, expected in manifest["files"].items():
             if _info(archive.read(name)) != expected:
                 raise ValueError(f"Integrity check failed: {name}")
@@ -180,6 +237,8 @@ def verify_archive(path: Path) -> dict:
 def verify_source(archive: Path, source: Path) -> dict:
     """Check that an intact archive also carries the currently reviewed sources."""
     manifest = verify_archive(archive)
+    if manifest["format"] != RELEASE_FORMAT:
+        raise ValueError("ZIP has an older release inventory; build a new archive to compare current source")
     root = source.resolve()
     for name, expected in manifest["files"].items():
         if _info(_read_file(root, name)) != expected:

@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+from fastapi.testclient import TestClient
+
 
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
@@ -57,7 +59,7 @@ def percentiles(samples):
 def wait_for_review(client, task):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        task = client.get(f"/api/tasks/{task['id']}").get_json()["task"]
+        task = client.get(f"/api/tasks/{task['id']}").json()["task"]
         if task["status"] == "completed":
             return
         if task["status"] == "failed":
@@ -90,12 +92,12 @@ def benchmark(client, store, count):
                     f"/api/records/{record_id}/review", json={"label": "L1 公开"}
                 )
             elapsed = (time.perf_counter_ns() - started) / 1e6
-            assert response.status_code == 200, response.get_json()
+            assert response.status_code == 200, response.json()
             if index >= warmup:
                 wall_ms.append(elapsed)
                 aggregate_ms.append(sum(store.aggregate_ms))
             if endpoint == "review":
-                wait_for_review(client, response.get_json()["result"]["task"])
+                wait_for_review(client, response.json()["result"]["task"])
         print(json.dumps({
             "rows": count,
             "endpoint": endpoint,
@@ -139,7 +141,8 @@ def main():
                 neural_learner=FakeNeuralLearner(),
                 rag_service=FakeRAGService(),
             )
-            benchmark(app.test_client(), store, len(rows) * copies)
+            with TestClient(app) as client:
+                benchmark(client, store, len(rows) * copies)
 
 
 if __name__ == "__main__":

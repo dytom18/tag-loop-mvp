@@ -1,4 +1,4 @@
-"""Standalone Milvus dense retrieval service for the Flask application."""
+"""Standalone Milvus dense retrieval service for the FastAPI application."""
 
 from __future__ import annotations
 

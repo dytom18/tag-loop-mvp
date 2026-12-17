@@ -1,6 +1,9 @@
+from contextlib import closing
 from pathlib import Path
 import hashlib
 import json
+import shutil
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
@@ -68,6 +71,31 @@ class PortableReleaseTests(unittest.TestCase):
             with patch.object(launcher, 'ROOT', root):
                 launcher.initialize_demo('demo')
             self.assertEqual(database.read_bytes(), b'leave existing user data alone')
+
+    def test_demo_rule_failure_leaves_no_partial_database_and_can_retry(self):
+        import numpy as np
+        from src.bge_adapter import HTTPBGEAdapter
+        from tools import portable_runtime as launcher
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            demo = 'examples/retail-crm-demo'
+            shutil.copytree(portable.ROOT / demo, root / demo)
+            database = root / 'data/tagloop.sqlite3'
+            with patch.object(launcher, 'ROOT', root), patch.object(
+                HTTPBGEAdapter, 'embed_texts', side_effect=lambda texts: np.ones((len(texts), 768), dtype='float32'),
+            ):
+                with patch('src.asset_governance.save_rules', side_effect=RuntimeError('rules unavailable')):
+                    with self.assertRaisesRegex(RuntimeError, 'rules unavailable'):
+                        launcher.initialize_demo('demo')
+                self.assertFalse(database.exists())
+                self.assertEqual(list(database.parent.iterdir()), [])
+                launcher.initialize_demo('demo')
+
+            with closing(sqlite3.connect(database)) as connection:
+                self.assertEqual(connection.execute('SELECT knowledge_base FROM knowledge_documents').fetchall(), [('demo',)])
+                self.assertEqual(connection.execute('SELECT knowledge_base, version FROM asset_rule_sets').fetchall(),
+                                 [('demo', 'CRM-portable-v1')])
 
     @unittest.skipUnless(__import__('sys').platform == 'win32', 'Windows process control')
     def test_failed_stop_preserves_service_marker(self):

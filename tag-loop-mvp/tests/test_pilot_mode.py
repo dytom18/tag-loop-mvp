@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from tests.http_client import APIClient
 from src.app import TagStore, create_app
 from src.online_learning import OnlineTextLearner
 from src.retrieval import RAGKnowledgeService
@@ -31,21 +32,21 @@ class PilotModeTests(unittest.TestCase):
             online = OnlineTextLearner(root / "online_model.joblib")
             learner = FakeNeuralLearner()
             with patch.dict(os.environ, {"TAGLOOP_PILOT": "1", "TAGLOOP_BGE_URL": ""}):
-                client = create_app(
+                client = APIClient(create_app(
                     store, jev_engine=FakeJevEngine(),
                     neural_learner=learner, rag_service=FakeRAGService(),
-                ).test_client()
-            self.assertTrue(client.get("/api/state").json["pilot_mode"])
+                ))
+            self.assertTrue(client.get("/api/state").json()["pilot_mode"])
             self.assertEqual(client.post("/api/tasks/train-adapter", json={}).status_code, 403)
             self.assertEqual(client.post("/api/tasks/train-reason-model", json={}).status_code, 403)
             suggestion = client.post("/api/documents/analyze", json={"text": "门店运营统计", "engine": "fusion"})
-            self.assertEqual(suggestion.status_code, 200, suggestion.json)
-            record_id = suggestion.json["result"]["record"]["record_id"]
+            self.assertEqual(suggestion.status_code, 200, suggestion.json())
+            record_id = suggestion.json()["result"]["record"]["record_id"]
             saved = client.post(f"/api/records/{record_id}/review", json={
                 "label": "L2 内部", "note": "仅供运营部内部使用", "reviewer": "测试审核员",
             })
-            self.assertEqual(saved.status_code, 200, saved.json)
-            indexed = wait_for_task(client, saved.json["result"]["task"])
+            self.assertEqual(saved.status_code, 200, saved.json())
+            indexed = wait_for_task(client, saved.json()["result"]["task"])
             self.assertTrue(indexed["rag_indexed"])
             self.assertTrue(indexed["online_learning"]["skipped"])
             self.assertFalse(online.ready())

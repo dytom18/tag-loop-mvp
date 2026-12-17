@@ -22,6 +22,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet._reader import WorkSheetParser
 
 from . import asset_governance as governance
+from .field_inventory import COLUMNS, GROUP_FIELDS, IDENTITY, FieldInventory
 from .sensitive_rules import scan_sample_categories
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -42,6 +43,7 @@ FIELD_LABELS = {
     "inventory_round": "盘点期",
     "scan_category": "授权扫描类别",
     "scan_sample": "授权扫描样本",
+    **{key: names[0] for key, names in COLUMNS.items()},
 }
 REQUIRED_COLUMNS = ("external_id", "text")
 DEFAULT_FIELDS = {"source", "category", "purpose", "owner", "sharing", "revision", "inventory_round"}
@@ -58,6 +60,7 @@ FIELD_ALIASES = {
     "inventory_round": ("inventory_period", "inventory_date", "盘点日期", "盘点批次", "盘点周期"),
     "scan_category": ("scan_categories", "扫描类别", "扫描类型", "识别类别"),
     "scan_sample": ("扫描样本", "格式扫描样本"),
+    **COLUMNS,
 }
 
 
@@ -133,7 +136,7 @@ def _find_header(entries, selected):
             if row_number > number + HEADER_SEARCH_DISTANCE:
                 break
             fields = {ALIAS_FIELDS.get(_header_key(_cell_text(cell))) for cell in row}
-            if all(field in fields for field in REQUIRED_COLUMNS):
+            if set(REQUIRED_COLUMNS) <= fields or set(IDENTITY) <= fields:
                 return following, entries
         return entry, chain(buffered, entries)
     return (1, []), iter(())
@@ -342,19 +345,23 @@ class _Issues:
     def __init__(self):
         self.count = 0
         self.details = []
+        self.by_field = defaultdict(int)
 
     def add(self, row, field, message):
         self.count += 1
+        self.by_field[field] += 1
         if len(self.details) < MAX_ISSUE_DETAILS:
             self.details.append({"row": row, "field": field, "message": message})
 
 
-def _validate_data(data, mapping, candidates, defaults, old_label_columns):
+def _validate_data(data, mapping, candidates, defaults, old_label_columns, inventory):
     errors, warnings = _Issues(), _Issues()
     if old_label_columns:
         warnings.add(None, "label", "检测到原表分级或标签列，新批次不会采用旧标签")
-    required = (*REQUIRED_COLUMNS, "inventory_round")
-    ambiguous = [field for field, indexes in candidates.items() if len(indexes) > 1 and mapping[field] is None]
+    required = (IDENTITY if inventory else REQUIRED_COLUMNS) + ("inventory_round",)
+    field_headers = all(candidates[key] or mapping[key] is not None for key in IDENTITY)
+    ambiguous = [field for field, indexes in candidates.items() if len(indexes) > 1 and mapping[field] is None
+                 and (inventory or field not in COLUMNS or (field_headers and field in IDENTITY))]
     for field in ambiguous:
         errors.add(None, field, f"有多列可对应{FIELD_LABELS[field]}，请核对并选择")
     unmapped_required = [
@@ -377,9 +384,12 @@ def _validate_data(data, mapping, candidates, defaults, old_label_columns):
         values = {}
         bad_fields = set()
         for field, index in mapping.items():
+            if not inventory and field in COLUMNS:
+                continue
             cell = cells[index] if index is not None and index < len(cells) else None
             try:
-                values[field] = _read_value(cell, field) or defaults.get(field, "")
+                default = "" if inventory and field in (*GROUP_FIELDS, "source") else defaults.get(field, "")
+                values[field] = _read_value(cell, field) or default
             except ValueError as exc:
                 values[field] = ""
                 bad_fields.add(field)
@@ -389,6 +399,20 @@ def _validate_data(data, mapping, candidates, defaults, old_label_columns):
             if not values[field] and field not in bad_fields and field not in unmapped_required and field not in ambiguous:
                 errors.add(number, field, f"缺少{FIELD_LABELS[field]}")
                 bad_fields.add(field)
+
+        if inventory:
+            for field in ("database_name", "schema_name", "table_name", "column_name", "source"):
+                if len(values[field]) > 500:
+                    errors.add(number, field, f"{FIELD_LABELS[field]}不能超过 500 字符")
+                    bad_fields.add(field)
+        if inventory and all(values[field] for field in IDENTITY) and not bad_fields.intersection((*COLUMNS, "source")):
+            inventory.organize(number, values, defaults)
+            if values["external_id"].startswith(("=", "+", "-", "@")):
+                errors.add(number, "external_id", "生成的编号含公式前缀，请检查来源、库名和表名")
+                bad_fields.add("external_id")
+            if not values["text"] and not bad_fields.intersection({"column_comment", "text"}):
+                errors.add(number, "text", "无法确定字段含义，请在字段清单中补充描述")
+                bad_fields.add("text")
 
         round_value = values["inventory_round"]
         if round_value:
@@ -431,7 +455,7 @@ def _validate_data(data, mapping, candidates, defaults, old_label_columns):
     preview_rows = [
         {"row": number, "values": values, "missing_fields": [
             field for field in FIELD_LABELS
-            if field in (*required, *governance.ASSET_FIELD_LABELS) and not values[field]
+            if field in (*required, *REQUIRED_COLUMNS, *governance.ASSET_FIELD_LABELS) and not values.get(field)
         ]}
         for number, values in list(values_by_row.items())[:MAX_PREVIEW_ROWS]
     ]
@@ -460,6 +484,7 @@ def _preview_metadata(filename, sheets, sheet, header_row, defaults):
 def prepare_import(
     payload: bytes, filename: str, *, sheet: str | None = None, header_row: int | None = None,
     mapping: dict | None = None, defaults: dict | None = None,
+    table_defaults: dict | None = None, descriptions: dict | None = None,
 ) -> tuple[dict, list[dict]]:
     """Return the JSON-ready preview and normalized rows that pass row validation."""
     if not isinstance(payload, bytes) or not isinstance(filename, str) or not filename.strip():
@@ -477,6 +502,8 @@ def prepare_import(
     if defaults and any(not isinstance(value, str) for value in defaults.values()):
         raise ValueError("整批补充值必须使用文本")
     normalized_defaults = {field: value.strip() for field, value in (defaults or {}).items()}
+    if any(value is not None and not isinstance(value, dict) for value in (table_defaults, descriptions)):
+        raise ValueError("按表补充和字段描述必须按表名、行号提交")
 
     filename = filename.strip()
     suffix = PurePath(filename).suffix.lower()
@@ -518,12 +545,25 @@ def prepare_import(
         raise ValueError("请将表格另存为普通 .xlsx 或 CSV 后上传")
 
     candidates, selected_mapping, old_label_columns = _resolve_mapping(labels, mapping or {})
+    inventory = None
+    if all(selected_mapping[key] is not None for key in IDENTITY):
+        inventory = FieldInventory(table_defaults or {}, descriptions or {}, selected_mapping)
+    elif table_defaults or descriptions:
+        raise ValueError("需要先选好表名和字段名列，才能按表补充信息")
     sample_columns = {*candidates["scan_sample"], selected_mapping["scan_sample"]}
     errors, warnings, preview_rows, rows = _validate_data(
-        data, selected_mapping, candidates, normalized_defaults, old_label_columns,
+        data, selected_mapping, candidates, normalized_defaults, old_label_columns, inventory,
     )
+    metadata = _preview_metadata(filename, sheets, sheet, selected_header, normalized_defaults)
+    if inventory:
+        metadata["inventory"] = inventory.preview()
+        metadata["inventory"]["missing_counts"] = {
+            field: count for field, count in warnings.by_field.items() if field in governance.ASSET_FIELD_LABELS
+        }
+        for field in metadata["fields"]:
+            field["required"] = field["key"] in IDENTITY
     return {
-        **_preview_metadata(filename, sheets, sheet, selected_header, normalized_defaults),
+        **metadata,
         "columns": _column_samples(labels, data, sample_columns, selected_mapping["external_id"]),
         "mapping": selected_mapping, "mapping_candidates": candidates,
         "total_rows": len(data), "valid_rows": len(rows), "can_import": bool(rows) and not errors.count,

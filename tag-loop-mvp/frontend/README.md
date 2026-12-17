@@ -1,6 +1,6 @@
 # 分级台前端
 
-Vue 3 负责页面和组件，Vite 负责开发与构建。所有业务请求通过 `/api` 访问 Flask。
+Vue 3 负责页面和组件，Vite 负责开发与构建。所有业务请求通过 `/api` 访问 FastAPI，业务接口由 Uvicorn 提供服务。
 
 需要 Node.js 20.19+ 或 22.12+，当前验收使用 Node.js 24。
 
@@ -32,7 +32,7 @@ npm run build
 
 ## 单机试点
 
-构建后，在项目根目录运行 `start.bat`。它分别启动 Flask 接口进程与前端静态服务进程。前端静态服务由 `tools/serve_frontend.py` 提供并转发 API 请求，试点机器使用已构建的交付包即可运行。`stop.bat` 同时停止两者和脚本管理的模型服务。
+构建后，在项目根目录运行 `start.bat`。它分别启动 FastAPI 接口进程与前端静态服务进程。前端静态服务由 `tools/serve_frontend.py` 提供并转发 API 请求，试点机器使用已构建的交付包即可运行。`stop.bat` 同时停止两者和脚本管理的模型服务。
 
 ## 代码位置
 

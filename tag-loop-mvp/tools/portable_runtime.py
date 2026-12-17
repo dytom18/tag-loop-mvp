@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import traceback
 import urllib.request
@@ -137,8 +138,9 @@ def preflight():
         if file_info(ROOT / name) != manifest['files'][name]:
             raise ValueError(f'文件缺失或版本不符：{name}，请完整重新解压。')
     probes = {}
-    for name in ['flask', 'fastapi', 'uvicorn', 'jieba', 'openpyxl', 'numpy',
-                 'sklearn', 'torch', 'transformers', 'setfit', 'sentence_transformers', 'safetensors']:
+    for name in ['python_multipart', 'fastapi', 'uvicorn', 'jieba', 'openpyxl', 'numpy',
+                 'sklearn', 'torch', 'transformers', 'setfit', 'sentence_transformers', 'safetensors',
+                 'langgraph.graph']:
         module = importlib.import_module(name)
         path = Path(module.__file__).resolve()
         if not path.is_relative_to(ROOT / 'runtime'):
@@ -149,23 +151,35 @@ def preflight():
 
 
 def initialize_demo(domain):
-    if (ROOT / 'data/tagloop.sqlite3').exists():
+    database = ROOT / 'data/tagloop.sqlite3'
+    if database.exists():
         return
     from src.app import TagStore
     from src.bge_adapter import HTTPBGEAdapter
     from src.retrieval import RAGKnowledgeService
     from src import asset_governance as governance
-    store = TagStore(ROOT / 'data/tagloop.sqlite3', ROOT / 'data/model.joblib')
+    database.parent.mkdir(parents=True, exist_ok=True)
     encoder = HTTPBGEAdapter('http://127.0.0.1:4182')
-    rag = RAGKnowledgeService(store.db_path, encoder.embed_texts, encoder_id='bge-base-zh-768',
-                              bm25_url='', dense_url='')
-    if not rag.list_documents(domain):
+    with TemporaryDirectory(prefix='demo-seed-', dir=database.parent) as scratch:
+        pending = Path(scratch) / database.name
+        store = TagStore(pending, Path(scratch) / 'model.joblib')
+        rag = RAGKnowledgeService(store.db_path, encoder.embed_texts, encoder_id='bge-base-zh-768',
+                                  bm25_url='', dense_url='')
         fixtures = ROOT / 'examples/retail-crm-demo'
         rag.add_document(title='澄禾零售 CRM 数据分类分级制度', version='v1',
                          knowledge_base=domain, content=(fixtures / '01-分级制度.txt').read_text(encoding='utf-8-sig'))
         with store.database() as connection:
             governance.save_rules(connection, domain, 'CRM-portable-v1',
                                   (fixtures / '02-企业规则.csv').read_text(encoding='utf-8-sig'), store.labels())
+        # Commit the completed demo in one step without replacing a database
+        # that appeared while the model was indexing the fixture.
+        try:
+            if sys.platform == 'win32':
+                pending.rename(database)
+            else:
+                database.hardlink_to(pending)
+        except FileExistsError:
+            pass
 
 
 def wait_ready(url, timeout, process):

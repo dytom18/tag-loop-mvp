@@ -13,7 +13,6 @@ import sqlite3
 import threading
 import unicodedata
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -21,7 +20,14 @@ from pathlib import Path
 from uuid import uuid4
 
 import joblib
-from flask import Flask, Response, jsonify, request, send_file
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.routing import APIRoute
+from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import FileResponse, JSONResponse, Response
+import logging
+import uvicorn
+from .http_support import RequestData, RequestSizeLimitMiddleware, read_request
 from tempfile import TemporaryDirectory
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -31,8 +37,11 @@ from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
 
 from .sensitive_rules import extract_rule_entities
-from .bge_adapter import HTTPBGEAdapter
+from .background_tasks import BackgroundTaskManager
+from .bge_adapter import ENTERPRISE_HEAD_PROFILES, HTTPBGEAdapter
 from . import asset_governance as governance
+from . import batch_agent
+from .investigation import investigate
 from .fusion import assess_single_prediction, fuse_predictions
 from .local_engine import (
     EngineUnavailable,
@@ -262,82 +271,6 @@ def choose_prediction(classes, probabilities) -> tuple[str, float]:
     return str(ordered_classes[best]), float(probabilities[best])
 
 
-class BackgroundTaskManager:
-    """Run expensive model and index work outside HTTP request threads."""
-
-    def __init__(self, max_workers: int = 1):
-        self.executor = ThreadPoolExecutor(
-            max_workers=max_workers,
-            thread_name_prefix="tagloop-task",
-        )
-        self.lock = threading.RLock()
-        self.tasks: dict[str, dict] = {}
-        self.futures: dict[str, object] = {}
-
-    def submit(self, kind: str, label: str, callback) -> dict:
-        task_id = uuid4().hex[:12]
-        task = {
-            "id": task_id,
-            "kind": kind,
-            "label": label,
-            "status": "queued",
-            "progress": 0,
-            "result": None,
-            "error": None,
-            "created_at": now_iso(),
-            "started_at": None,
-            "finished_at": None,
-        }
-        with self.lock:
-            self.tasks[task_id] = task
-            self.futures[task_id] = self.executor.submit(
-                self._run,
-                task_id,
-                callback,
-            )
-        return self.get(task_id)
-
-    def _run(self, task_id: str, callback) -> None:
-        with self.lock:
-            task = self.tasks[task_id]
-            task["status"] = "running"
-            task["progress"] = 10
-            task["started_at"] = now_iso()
-        try:
-            result = callback()
-            with self.lock:
-                task["status"] = "completed"
-                task["progress"] = 100
-                task["result"] = result
-                task["finished_at"] = now_iso()
-        except Exception as exc:
-            with self.lock:
-                task["status"] = "failed"
-                task["error"] = str(exc)
-                task["finished_at"] = now_iso()
-
-    def get(self, task_id: str) -> dict | None:
-        with self.lock:
-            task = self.tasks.get(task_id)
-            return dict(task) if task else None
-
-    def list(self, limit: int = 20) -> list[dict]:
-        with self.lock:
-            tasks = sorted(
-                self.tasks.values(),
-                key=lambda item: item["created_at"],
-                reverse=True,
-            )
-            return [dict(item) for item in tasks[: max(1, min(limit, 100))]]
-
-    def wait(self, task_id: str, timeout: float = 300.0) -> dict | None:
-        with self.lock:
-            future = self.futures.get(task_id)
-        if future is not None:
-            future.result(timeout=timeout)
-        return self.get(task_id)
-
-
 class TagStore:
     def __init__(self, db_path: Path = DB_PATH, model_path: Path = MODEL_PATH):
         self.db_path = Path(db_path)
@@ -443,6 +376,8 @@ class TagStore:
                     ON records(split, reviewed, confidence);
                 CREATE INDEX IF NOT EXISTS idx_events_created
                     ON review_events(created_at);
+                CREATE INDEX IF NOT EXISTS idx_last_record_review
+                    ON review_events(record_id, id DESC) WHERE event_type = 'record_reviewed';
                 """
             )
             connection.execute("BEGIN IMMEDIATE")
@@ -567,6 +502,7 @@ class TagStore:
             "batch_id": "TEXT",
             "analysis_error": "TEXT",
             "asset_context_json": "TEXT",
+            "exclude_from_training": "INTEGER NOT NULL DEFAULT 0",
         }
         for name, column_type in additions.items():
             if name not in columns:
@@ -783,18 +719,27 @@ class TagStore:
     ) -> list[tuple[str, str]]:
         return self._training_samples(knowledge_base=knowledge_base)
 
+    # Review timestamps have second precision. The event ID resolves ties even
+    # when the reviewer worked through batches in reverse import order.
+    _REVIEW_SEQUENCE = """COALESCE((
+        SELECT id FROM review_events
+        WHERE record_id = records.id AND event_type = 'record_reviewed'
+        ORDER BY id DESC LIMIT 1
+    ), 0)"""
+
     def reason_training_samples(self, knowledge_base: str) -> list[dict]:
         with self.database() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT text, human_label, review_note, reviewer, batch_id, asset_context_json, fusion_json
                 FROM records
                 WHERE knowledge_base = ? AND split = 'review' AND reviewed = 1
+                  AND exclude_from_training = 0
                   AND review_action IN ('accepted', 'corrected')
                   AND trim(COALESCE(human_label, '')) != ''
                   AND trim(COALESCE(review_note, '')) != ''
                   AND (batch_id IS NULL OR trim(COALESCE(reviewer, '')) != '')
-                ORDER BY reviewed_at DESC, id DESC
+                ORDER BY reviewed_at DESC, {self._REVIEW_SEQUENCE} DESC, id DESC
                 """,
                 (knowledge_base,),
             ).fetchall()
@@ -1006,7 +951,7 @@ class TagStore:
             return {"rows": len(rows), "record_ids": inserted_ids}
 
     def import_policy_batch(
-        self, rows: list[dict], knowledge_base: str, *, require_active_policy: bool = False,
+        self, rows: list[dict], knowledge_base: str, *, require_active_policy: bool = False, agent_mode=False,
     ) -> str:
         ids = [row["external_id"] for row in rows]
         duplicates = [asset_id for asset_id, count in Counter(ids).items() if count > 1]
@@ -1027,9 +972,17 @@ class TagStore:
                 if require_active_policy and not documents:
                     raise ValueError("这个知识库的制度已经变化，请添加生效的制度并重新检查表格")
                 snapshot.append(policy_digest)
+                if agent_mode:
+                    snapshot.append("controlled-agent-v1")
                 contexts = []
                 for row, context in zip(rows, assets):
                     fields = {field: context[field] for field in governance.ASSET_FIELDS}
+                    if agent_mode:
+                        fields["agent_mode"] = True
+                        if context.get("condition_answers"):
+                            if context["condition_policy"] != policy_digest:
+                                raise ValueError("制度已变化，请重新核对制度条件")
+                            fields.update(condition_answers=context["condition_answers"], condition_policy=policy_digest)
                     fingerprint = governance.digest([policy_digest, fields, row["text"], row["source"]])
                     contexts.append(json.dumps({**fields, "fingerprint": fingerprint}, ensure_ascii=False))
             canonical = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
@@ -1063,6 +1016,13 @@ class TagStore:
         for row in governance.reuse_published_assets(connection, batch_id, knowledge_base):
             asset = json.loads(row["asset_context_json"])
             previous = json.loads(row["previous_context"])
+            if asset.get("agent_mode"):
+                old = json.loads(row["fusion_json"] or "{}")
+                if (row["human_label"] not in DEFAULT_LABELS[:2]
+                        or not old.get("agent", {}).get("verified")
+                        or old.get("priority_level") != "P2"
+                        or (old["agent"].get("policy") or {}).get("label") != row["human_label"]):
+                    continue
             if (asset["category"], asset["sharing"]) in manual_rules or (
                 previous.get("final_category"), asset["sharing"]
             ) in manual_rules:
@@ -1155,35 +1115,29 @@ class TagStore:
         self,
         knowledge_base: str | None = None,
     ) -> list[tuple[str, str]]:
-        with self.database() as connection:
-            labeled = connection.execute(
-                """
-                SELECT text, truth_label AS label, knowledge_base
-                FROM records
-                WHERE split = 'labeled'
-                """
-            ).fetchall()
-            corrected = connection.execute(
-                """
-                SELECT text, human_label AS label, knowledge_base FROM records
-                WHERE split = 'review' AND reviewed = 1 AND human_label IS NOT NULL
-                """
-            ).fetchall()
+        scope = "AND knowledge_base = ?" if knowledge_base else ""
+        params = (knowledge_base,) if knowledge_base else ()
         by_text: dict[str, str] = {}
-        for row in labeled:
-            if (
-                knowledge_base
-                and row["knowledge_base"] != knowledge_base
+        with self.database() as connection:
+            for row in connection.execute(
+                f"""
+                SELECT text, truth_label AS label
+                FROM records
+                WHERE split = 'labeled' {scope}
+                ORDER BY id
+                """, params
             ):
-                continue
-            by_text[row["text"]] = row["label"]
-        for row in corrected:
-            if (
-                knowledge_base
-                and row["knowledge_base"] != knowledge_base
+                by_text[row["text"]] = row["label"]
+            for row in connection.execute(
+                f"""
+                SELECT text, human_label AS label FROM records
+                WHERE split = 'review' AND reviewed = 1 AND human_label IS NOT NULL
+                  AND exclude_from_training = 0 AND review_action IS NOT 'inherited'
+                  {scope}
+                ORDER BY reviewed_at, {self._REVIEW_SEQUENCE}, id
+                """, params
             ):
-                continue
-            by_text[row["text"]] = row["label"]
+                by_text[row["text"]] = row["label"]
         return list(by_text.items())
 
     def _eval_samples(self) -> list[tuple[str, str]]:
@@ -1542,7 +1496,24 @@ class TagStore:
             "update_token": update["token"] if update else None,
         }
 
-    def _bulk_review_tokens(self, connection, records) -> dict[int, str]:
+    @staticmethod
+    def _bulk_review_candidates(connection, batch_id):
+        # Skip large text fragments and evidence for rows that can never be
+        # bulk-confirmed. Recheck eligibility on save in _bulk_review_tokens.
+        return connection.execute(
+            """
+            SELECT id, batch_id, knowledge_base, machine_label, confidence, prompt_version,
+                   fusion_json, entities_json, reviewed, analysis_error, asset_context_json,
+                   human_label, review_note, reviewer, text, engine, source
+            FROM records
+            WHERE batch_id = ? AND split = 'review' AND reviewed = 0
+              AND machine_label IN (?, ?) AND confidence >= 0.75
+              AND COALESCE(analysis_error, '') = ''
+            ORDER BY id
+            """, (batch_id, *DEFAULT_LABELS[:2]),
+        ).fetchall()
+
+    def _bulk_review_tokens(self, connection, records, *, checked_scope=None) -> dict[int, str]:
         candidates = [
             record for record in records
             if not record["reviewed"] and not record["analysis_error"]
@@ -1552,23 +1523,19 @@ class TagStore:
         if not candidates:
             return {}
         try:
-            self._check_asset_policy(connection, candidates[0])
+            scope = checked_scope or self._check_asset_policy(connection, candidates[0])
         except governance.GovernanceConflict:
             return {}
-        prompt = connection.execute(
-            "SELECT version FROM prompt_versions WHERE is_active = 1 ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        version = prompt["version"] if prompt else "builtin"
         # A batch belongs to one knowledge base. Compare citations with the current
         # documents in that base, including when the search index is out of date.
-        documents = connection.execute(
-            """
-            SELECT id, version, content FROM knowledge_documents
-            WHERE knowledge_base = ? AND status = 'active' AND (effective_date IS NULL
-                   OR effective_date = '' OR effective_date <= date('now', 'localtime'))
-            """,
-            (candidates[0]["knowledge_base"],),
-        ).fetchall()
+        if scope:
+            _, version, _, documents = scope
+        else:
+            prompt = connection.execute(
+                "SELECT version FROM prompt_versions WHERE is_active = 1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            version = prompt["version"] if prompt else "builtin"
+            documents = governance.active_documents(connection, candidates[0]["knowledge_base"])
         current = {
             document["id"]: (
                 document["version"],
@@ -1597,6 +1564,8 @@ class TagStore:
                 continue
             fusion_json = record["fusion_json"]
             fusion = json.loads(fusion_json or "{}")
+            if asset and asset.get("agent_mode") and not fusion.get("agent", {}).get("verified"):
+                continue
             entities_json = record["entities_json"]
             entities = json.loads(entities_json or "[]")
             votes = fusion.get("model_votes") or []
@@ -2210,14 +2179,15 @@ class TagStore:
                     """
                 ).fetchall()
                 corrections = connection.execute(
-                    """
+                    f"""
                     SELECT text, source, human_label AS label,
                            original_machine_label, review_note
                     FROM records
                     WHERE split = 'review'
                       AND reviewed = 1
                       AND human_label IS NOT NULL
-                    ORDER BY reviewed_at, id
+                      AND exclude_from_training = 0 AND review_action IS NOT 'inherited'
+                    ORDER BY reviewed_at, {self._REVIEW_SEQUENCE}, id
                     """
                 ).fetchall()
                 evaluate = connection.execute(
@@ -2326,14 +2296,7 @@ class TagStore:
                 tokens = {}
                 if batch_status:
                     connection.execute("BEGIN")
-                    candidates = connection.execute(
-                        """
-                        SELECT id, batch_id, knowledge_base, machine_label, confidence, prompt_version,
-                               fusion_json, entities_json, reviewed, analysis_error, asset_context_json
-                        FROM records WHERE batch_id = ? AND split = 'review' AND reviewed = 0
-                        """,
-                        (batch_id,),
-                    ).fetchall()
+                    candidates = self._bulk_review_candidates(connection, batch_id)
                     tokens = self._bulk_review_tokens(connection, candidates)
                     ids = "SELECT value FROM json_each(?)"
                     clauses.append(f"id IN ({ids})" if status == "bulk" else f"id NOT IN ({ids})")
@@ -2550,6 +2513,7 @@ class TagStore:
                        SUM(machine_label IS NOT NULL OR (asset_batches.batch_id IS NOT NULL AND reviewed = 1)) AS suggested,
                        SUM(analysis_error IS NOT NULL AND reviewed = 0) AS failed,
                        SUM(review_action IS 'inherited') AS inherited,
+                       COALESCE(json_extract(asset_context_json, '$.agent_mode'), 0) AS agent_mode,
                        inventory_round, rule_version, published_at, published_by,
                        SUM(json_extract(asset_context_json, '$.protection_status') IS 'applied') AS protection_done
                 FROM records LEFT JOIN asset_batches ON records.batch_id = asset_batches.batch_id
@@ -2729,10 +2693,10 @@ def create_app(
     neural_learner: NeuralKnowledgeLearner | None = None,
     rag_service: RAGKnowledgeService | None = None,
     reason_learner: HTTPReasonAdapter | None = None,
-) -> Flask:
-    app = Flask(__name__, static_folder=None)
-    app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
-    app.json.ensure_ascii = False
+) -> FastAPI:
+    app = FastAPI(title="分级台业务 API")
+    app.add_middleware(RequestSizeLimitMiddleware, max_bytes=8 * 1024 * 1024)
+    logger = logging.getLogger(__name__)
     pilot_mode = os.getenv("TAGLOOP_PILOT") == "1" or (ROOT / "RELEASE-MANIFEST.json").is_file()
     tag_store = store or TagStore()
     jev_engine = jev_engine or JevDecisionEngine()
@@ -2740,44 +2704,61 @@ def create_app(
     bge_client = HTTPBGEAdapter(bge_url) if bge_url else None
     bge_probe = HTTPBGEAdapter(bge_url, timeout=3.0) if bge_url else None
     bge_health = bge_probe.health() if bge_probe else None
-    if bge_health:
-        embedding_encoder = bge_client.embed_texts
-        encoder_id = f"bge-base-zh-{bge_health['embedding_dim']}"
-        neural_learner = neural_learner or bge_client
-        if reason_learner is None and store is None:
+    manages_rag = rag_service is None
+    manages_neural = neural_learner is None
+    manages_reason = reason_learner is None and store is None
+    bge_connection_lock = threading.Lock()
+
+    def build_rag(health):
+        return RAGKnowledgeService(
+            tag_store.db_path,
+            bge_client.embed_texts if health else None,
+            encoder_id=f"bge-base-zh-{health['embedding_dim']}" if health else "keyword-only",
+            bm25_url="" if pilot_mode else None,
+            dense_url="" if pilot_mode else None,
+        )
+
+    def attach_bge(health):
+        nonlocal rag_service, neural_learner, reason_learner
+        if manages_rag:
+            rag_service = build_rag(health)
+        if manages_neural:
+            neural_learner = bge_client
+        if manages_reason:
             reason_learner = HTTPReasonAdapter(bge_url)
+
+    if bge_health:
+        attach_bge(bge_health)
     else:
-        embedding_encoder = None
-        encoder_id = "keyword-only"
         neural_learner = neural_learner or NeuralKnowledgeLearner(
             Path(tag_store.model_path).parent / "neural_adapters",
-            embedding_encoder,
-            encoder_id=encoder_id,
+            None,
+            encoder_id="keyword-only",
         )
-    rag_service = rag_service or RAGKnowledgeService(
-        tag_store.db_path,
-        embedding_encoder,
-        encoder_id=encoder_id,
-        bm25_url="" if pilot_mode else None,
-        dense_url="" if pilot_mode else None,
-    )
+        if manages_rag:
+            rag_service = build_rag(None)
     task_manager = BackgroundTaskManager(max_workers=1)
     reason_effects_lock = threading.Lock()
     reason_queue_lock = threading.Lock()
     reason_tasks: dict[str, str] = {}
 
     def error_response(message: str, status: int = 400):
-        return jsonify({"error": message}), status
+        return JSONResponse({"error": message}, status_code=status)
 
-    @app.before_request
-    def guard_pilot_tools():
+    def guard_pilot_tools(request: RequestData = Depends(read_request)):
         if pilot_mode and request.method == "POST" and request.endpoint in {
             "task_train_reason_model", "task_train_adapter",
             "neural_adapt",
             "load_long_text_demo", "seed", "import_training", "import_combined",
             "suggest_review_reason", "reset",
         }:
-            return error_response("单机试点版只开放制度分级和审核，训练请使用独立实验环境。", 403)
+            raise HTTPException(status_code=403, detail="单机试点版只开放制度分级和审核，训练请使用独立实验环境。")
+
+    app.router.dependencies.append(Depends(guard_pilot_tools))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_request: Request, error: StarletteHTTPException):
+        return JSONResponse({"error": str(error.detail)}, status_code=error.status_code, headers=error.headers)
 
     def reset_workspace_data() -> bool:
         reason_reset_pending = reason_learner is None
@@ -2795,7 +2776,7 @@ def create_app(
         try:
             return service.status()
         except Exception as exc:
-            app.logger.warning("%s 状态查询失败：%s", name, exc)
+            logger.warning("%s 状态查询失败：%s", name, exc)
             return {
                 "name": name, "available": False, "running": False,
                 "domains": [], "error": "服务暂时无法连接，请稍后重试。",
@@ -2874,10 +2855,10 @@ def create_app(
         }
         if pilot_mode:
             result["pilot_root"] = str(ROOT)
-        return jsonify(result)
+        return JSONResponse(result)
 
     @app.get("/api/state")
-    def state():
+    def state(request: RequestData = Depends(read_request)):
         include_records = request.args.get("include_records") in {
             "1",
             "true",
@@ -2887,7 +2868,7 @@ def create_app(
             record_limit = int(request.args.get("record_limit", 100))
         except (TypeError, ValueError):
             record_limit = 100
-        return jsonify(
+        return JSONResponse(
             enriched_state(
                 include_records=include_records,
                 record_limit=record_limit,
@@ -2895,13 +2876,13 @@ def create_app(
         )
 
     @app.get("/api/records")
-    def records():
+    def records(request: RequestData = Depends(read_request)):
         try:
             page = int(request.args.get("page", 1))
             page_size = int(request.args.get("page_size", 50))
         except (TypeError, ValueError):
             return error_response("page 和 page_size 必须是整数")
-        return jsonify(
+        return JSONResponse(
             tag_store.records_page(
                 page=page,
                 page_size=page_size,
@@ -2912,14 +2893,14 @@ def create_app(
             )
         )
 
-    @app.get("/api/records/<int:record_id>")
+    @app.get("/api/records/{record_id:int}")
     def record_detail(record_id: int):
         try:
-            return jsonify({"record": tag_store.get_record(record_id)})
+            return JSONResponse({"record": tag_store.get_record(record_id)})
         except LookupError as exc:
             return error_response(str(exc), 404)
 
-    @app.post("/api/records/<int:record_id>/suggest-reason")
+    @app.post("/api/records/{record_id:int}/suggest-reason")
     def suggest_review_reason(record_id: int):
         try:
             record = tag_store.get_record(record_id)
@@ -2937,19 +2918,19 @@ def create_app(
             return error_response("理由模型正在训练或清理，请稍后重试", 503)
         try:
             if tag_store._get_setting(REASON_RESET_PENDING) == "1":
-                return jsonify({
+                return JSONResponse({
                     "error": "工作区已重置，请先重新训练审核理由模型", "code": "reset_pending",
-                }), 409
+                }, status_code=409)
             reason = reason_learner.generate(record["knowledge_base"], evidence)
         except ReasonLearningError as exc:
             status = 409 if exc.code in {"not_trained", "base_model_missing"} else 503
-            return jsonify({"error": str(exc), "code": exc.code}), status
+            return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
         except Exception:
-            app.logger.exception("审核理由生成失败")
+            logger.exception("审核理由生成失败")
             return error_response("审核理由生成失败", 503)
         finally:
             reason_effects_lock.release()
-        return jsonify({
+        return JSONResponse({
             "record_id": record_id,
             "knowledge_base": record["knowledge_base"],
             "label": label,
@@ -2957,41 +2938,41 @@ def create_app(
         })
 
     @app.get("/api/tasks")
-    def tasks():
+    def tasks(request: RequestData = Depends(read_request)):
         try:
             limit = int(request.args.get("limit", 20))
         except (TypeError, ValueError):
             limit = 20
-        return jsonify({"tasks": task_manager.list(limit=limit)})
+        return JSONResponse({"tasks": task_manager.list(limit=limit)})
 
-    @app.get("/api/tasks/<task_id>")
+    @app.get("/api/tasks/{task_id}")
     def task_detail(task_id: str):
         task = task_manager.get(task_id)
         if not task:
             return error_response("后台任务不存在", 404)
-        return jsonify({"task": task})
+        return JSONResponse({"task": task})
 
     @app.get('/api/models/export/status')
-    def model_export_status():
+    def model_export_status(request: RequestData = Depends(read_request)):
         knowledge_base = str(request.args.get('knowledge_base') or '').strip()
         if not knowledge_base or len(knowledge_base) > 100:
             return error_response('请选择要导出的知识库')
         message = '模型服务未启动，暂时无法导出已有模型'
         unavailable = {'ready': False, 'portable': False, 'reason': message, 'message': message}
         if bge_client is None:
-            return jsonify({'classification': unavailable, 'reason': unavailable})
+            return JSONResponse({'classification': unavailable, 'reason': unavailable})
         try:
             result = bge_client.export_status(knowledge_base)
             if tag_store._get_setting(REASON_RESET_PENDING) == '1':
                 message = '理由模型正在等待清空，旧训练结果不能导出'
                 result['reason'] = {'ready': False, 'portable': False, 'reason': message, 'message': message}
-            return jsonify(result)
+            return JSONResponse(result)
         except Exception:
-            app.logger.warning('模型导出状态查询失败', exc_info=True)
-            return jsonify({'classification': unavailable, 'reason': unavailable})
+            logger.warning('模型导出状态查询失败', exc_info=True)
+            return JSONResponse({'classification': unavailable, 'reason': unavailable})
 
     @app.get('/api/models/export')
-    def model_export():
+    def model_export(request: RequestData = Depends(read_request)):
         from .model_export import validate_export_options
         knowledge_base = str(request.args.get('knowledge_base') or '').strip()
         kind = str(request.args.get('kind') or 'classification')
@@ -3009,22 +2990,20 @@ def create_app(
         destination = Path(temporary.name) / f'tagloop-{kind}-{version}.zip'
         try:
             bge_client.download_export(knowledge_base, destination, version=version, rule_version=rule_version, kind=kind)
-            response = send_file(destination, mimetype='application/zip', as_attachment=True,
-                                 download_name=destination.name, conditional=False, max_age=0)
+            response = FileResponse(destination, media_type='application/zip', filename=destination.name,
+                                    background=BackgroundTask(temporary.cleanup))
             response.headers['Cache-Control'] = 'no-store'
-            response.direct_passthrough = False
-            response.call_on_close(temporary.cleanup)
             return response
         except ValueError as exc:
             temporary.cleanup()
             return error_response(str(exc))
         except Exception:
             temporary.cleanup()
-            app.logger.warning('模型导出失败', exc_info=True)
+            logger.warning('模型导出失败', exc_info=True)
             return error_response('模型导出失败，请确认服务可用、模型文件完整，且没有正在训练', 503)
 
     @app.get("/api/reason-model/status")
-    def reason_model_status():
+    def reason_model_status(request: RequestData = Depends(read_request)):
         knowledge_base = request.args.get("knowledge_base", "").strip() or "默认知识库"
         model = {
             "knowledge_base": knowledge_base, "status": "unavailable",
@@ -3043,14 +3022,14 @@ def create_app(
                 "ready": False, "sample_count": 0, "trained_at": None, "training_loss": None,
                 "optimizer_steps": 0, "code": "reset_pending",
             }
-        return jsonify({
+        return JSONResponse({
             "knowledge_base": knowledge_base,
             "training_samples": len(tag_store.reason_training_samples(knowledge_base)),
             "model": model,
         })
 
     @app.post("/api/tasks/train-reason-model")
-    def task_train_reason_model():
+    def task_train_reason_model(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return error_response("请选择要训练的知识库")
@@ -3080,15 +3059,15 @@ def create_app(
         with reason_queue_lock:
             existing = task_manager.get(reason_tasks.get(knowledge_base, ""))
             if existing and existing["status"] in {"queued", "running"}:
-                return jsonify({"task": existing}), 202
+                return JSONResponse({"task": existing}, status_code=202)
             task = task_manager.submit(
                 "train_reason_model", f"训练「{knowledge_base}」的审核理由模型", run,
             )
             reason_tasks[knowledge_base] = task["id"]
-        return jsonify({"task": task}), 202
+        return JSONResponse({"task": task}, status_code=202)
 
     @app.post("/api/tasks/train-adapter")
-    def task_train_adapter():
+    def task_train_adapter(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         knowledge_base = str(
             payload.get("knowledge_base", "默认知识库")
@@ -3113,7 +3092,7 @@ def create_app(
             f"训练「{knowledge_base}」的模型",
             run,
         )
-        return jsonify({"task": task}), 202
+        return JSONResponse({"task": task}, status_code=202)
 
     @app.post("/api/tasks/reindex")
     def task_reindex():
@@ -3122,7 +3101,7 @@ def create_app(
             "更新搜索资料",
             rag_service.reindex_all,
         )
-        return jsonify({"task": task}), 202
+        return JSONResponse({"task": task}, status_code=202)
 
     @app.post("/api/tasks/sync-indexes")
     def task_sync_indexes():
@@ -3131,22 +3110,83 @@ def create_app(
             "同步远程检索索引",
             rag_service.sync_remote_indexes,
         )
-        return jsonify({"task": task}), 202
+        return JSONResponse({"task": task}, status_code=202)
+
+    experiment_unavailable = "暂时连不上实验模型。BGE 服务就绪后，可以重新检查。"
+
+    @app.get("/api/experiments/enterprise-heads")
+    def enterprise_heads_status():
+        if pilot_mode:
+            return error_response("企业分类实验仅在开发环境开放", 403)
+        if bge_probe is not None:
+            try:
+                return JSONResponse(bge_probe.enterprise_heads_status())
+            except (OSError, ValueError) as exc:
+                logger.warning("企业分类实验状态查询失败：%s", exc)
+        return JSONResponse({"available": False, "message": experiment_unavailable})
+
+    @app.post("/api/experiments/investigate")
+    def investigate_record(request: RequestData = Depends(read_request)):
+        if pilot_mode:
+            return error_response("调查实验仅在开发环境开放", 403)
+        try:
+            client = HTTPBGEAdapter(bge_url, timeout=20) if bge_url else None
+            return JSONResponse({"result": investigate(tag_store, rag_service, client, request.get_json(silent=True))})
+        except governance.GovernanceConflict as error:
+            return error_response(str(error), 409)
+        except LookupError as error:
+            return error_response(str(error), 404)
+        except ValueError as error:
+            return error_response(str(error))
+
+    @app.post("/api/experiments/enterprise-heads")
+    def try_enterprise_heads(request: RequestData = Depends(read_request)):
+        if pilot_mode:
+            return error_response("企业分类实验仅在开发环境开放", 403)
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return error_response("请选择实验方案并填写资产描述")
+        profile, text = payload.get("profile"), payload.get("text")
+        if not isinstance(profile, str) or profile not in ENTERPRISE_HEAD_PROFILES:
+            return error_response("请选择通用、客户 CRM、人事或财务方案")
+        if not isinstance(text, str) or not text.strip() or len(text.strip()) > 4000:
+            return error_response("请填写不超过 4000 字的资产描述")
+        if bge_client is not None:
+            try:
+                return JSONResponse({"result": bge_client.try_enterprise_heads(profile, text.strip())})
+            except (OSError, ValueError, KeyError) as exc:
+                logger.warning("企业分类实验推理失败：%s", exc)
+        return error_response(experiment_unavailable, 503)
 
     @app.post("/api/train")
     @app.post("/api/tasks/train-baseline")
     @app.post("/api/tasks/human-tuning")
-    @app.route("/api/experiments/human-tuning", methods=["GET", "POST"])
+    @app.get("/api/experiments/human-tuning")
+    @app.post("/api/experiments/human-tuning")
     def retired_classifiers():
         return error_response("旧分类器和旧评估入口已停用，请使用本库 BGE 训练与独立样本验收。", 410)
 
     @app.get("/api/engine/status")
     def engine_status():
-        return jsonify(engine_state())
+        return JSONResponse(engine_state())
+
+    @app.post("/api/engine/connect-bge")
+    def connect_bge():
+        nonlocal bge_health
+        if pilot_mode:
+            return error_response("试点模式不提供 BGE 模型服务。", 403)
+        with bge_connection_lock:
+            health = bge_probe.health() if bge_probe else None
+            if not health:
+                return error_response("后端暂时连不上 BGE，请稍后重试。", 503)
+            if bge_health is None:
+                attach_bge(health)
+            bge_health = health
+        return JSONResponse({"running": True})
 
     @app.get("/api/prompts")
     def prompts():
-        return jsonify(
+        return JSONResponse(
             {
                 "active": tag_store.active_prompt(),
                 "versions": tag_store.prompt_versions(),
@@ -3154,7 +3194,7 @@ def create_app(
         )
 
     @app.post("/api/prompts")
-    def create_prompt():
+    def create_prompt(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         try:
             prompt = tag_store.create_prompt(
@@ -3164,7 +3204,7 @@ def create_app(
                 notes=str(payload.get("notes", "")),
                 activate=bool(payload.get("activate", True)),
             )
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": prompt,
                     "active": tag_store.active_prompt(),
@@ -3174,11 +3214,11 @@ def create_app(
         except ValueError as exc:
             return error_response(str(exc))
 
-    @app.post("/api/prompts/<int:prompt_id>/activate")
+    @app.post("/api/prompts/{prompt_id:int}/activate")
     def activate_prompt(prompt_id: int):
         try:
             prompt = tag_store.activate_prompt(prompt_id)
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": prompt,
                     "active": prompt,
@@ -3189,7 +3229,7 @@ def create_app(
             return error_response(str(exc), 404)
 
     @app.post("/api/documents/analyze")
-    def analyze_document():
+    def analyze_document(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         text = str(payload.get("text", ""))
         title = str(payload.get("title", "")).strip()
@@ -3208,14 +3248,14 @@ def create_app(
                 ).strip()
                 or "默认知识库",
             )
-            return jsonify({"result": result, "state": enriched_state()})
+            return JSONResponse({"result": result, "state": enriched_state()})
         except EngineUnavailable as exc:
             return error_response(str(exc), 503)
         except ValueError as exc:
             return error_response(str(exc))
 
     @app.post("/api/suggest")
-    def suggest_document():
+    def suggest_document(request: RequestData = Depends(read_request)):
         """Return a model suggestion without writing a review record."""
         payload = request.get_json(silent=True) or {}
         text = str(payload.get("text", ""))
@@ -3236,14 +3276,16 @@ def create_app(
                 ).strip()
                 or "默认知识库",
             )
-            return jsonify({"result": result})
+            return JSONResponse({"result": result})
         except EngineUnavailable as exc:
             return error_response(str(exc), 503)
         except ValueError as exc:
             return error_response(str(exc))
 
     @app.post("/api/demo/long-text")
-    def load_long_text_demo():
+    def load_long_text_demo(request: RequestData = Depends(read_request)):
+        if not (SEED_DIR / "sample_long_training.json").is_file():
+            return error_response("本安装包请使用 CRM 演示清单", 404)
         payload = request.get_json(silent=True) or {}
         try:
             with review_effects_lock, reason_effects_lock, tag_store.lock:
@@ -3256,21 +3298,23 @@ def create_app(
                         raise ValueError("载入示例会清空当前工作区，需要 RESET 确认")
                     reset_workspace_data()
             result = tag_store.load_long_text_sample()
-            return jsonify({"result": result, "state": enriched_state()})
+            return JSONResponse({"result": result, "state": enriched_state()})
         except ValueError as exc:
             return error_response(str(exc))
 
     @app.post("/api/seed")
     def seed():
+        if not (SEED_DIR / "sample_training.json").is_file():
+            return error_response("本安装包请使用 CRM 演示清单", 404)
         try:
             result = tag_store.load_sample()
 
-            return jsonify({"result": result, "state": enriched_state()})
+            return JSONResponse({"result": result, "state": enriched_state()})
         except ValueError as exc:
             return error_response(str(exc), 409)
 
     @app.post("/api/import/training")
-    def import_training():
+    def import_training(request: RequestData = Depends(read_request)):
         upload = request.files.get("file")
         if not upload:
             return error_response("请选择 CSV 文件")
@@ -3285,12 +3329,12 @@ def create_app(
                 knowledge_base=knowledge_base,
             )
 
-            return jsonify({"result": result, "state": enriched_state()})
+            return JSONResponse({"result": result, "state": enriched_state()})
         except ValueError as exc:
             return error_response(str(exc))
 
     @app.post("/api/import")
-    def import_combined():
+    def import_combined(request: RequestData = Depends(read_request)):
         upload = request.files.get("file")
         if not upload:
             return error_response("请选择 CSV 文件")
@@ -3317,7 +3361,7 @@ def create_app(
                     knowledge_base=knowledge_base,
                 )
 
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": {
                         "training_rows": len(labeled),
@@ -3336,6 +3380,12 @@ def create_app(
     batch_task_lock = threading.Lock()
 
     def analyze_review_target(record, *, engine="fusion"):
+        result = predict_review_target(record, engine=engine)
+        if json.loads(record["asset_context_json"] or "{}").get("agent_mode"):
+            batch_agent.check_prediction(tag_store, rag_service, bge_client, record, result["prediction"])
+        return result
+
+    def predict_review_target(record, *, engine):
         text = record["text"]
         reason = ""
         manual_rule = None
@@ -3428,16 +3478,16 @@ def create_app(
 
     @app.get("/api/batches")
     def policy_batches():
-        return jsonify({"batches": tag_store.list_policy_batches()})
+        return JSONResponse({"batches": tag_store.list_policy_batches()})
 
     @app.get("/api/governance/rules")
-    def asset_rules():
+    def asset_rules(request: RequestData = Depends(read_request)):
         knowledge_base = request.args.get("knowledge_base", "").strip()
         with tag_store.database() as connection:
-            return jsonify(governance.active_rules(connection, knowledge_base))
+            return JSONResponse(governance.active_rules(connection, knowledge_base))
 
     @app.post("/api/governance/rules")
-    def upload_asset_rules():
+    def upload_asset_rules(request: RequestData = Depends(read_request)):
         upload = request.files.get("file")
         if not upload:
             return error_response("请选择规则表 CSV")
@@ -3449,26 +3499,26 @@ def create_app(
                     connection, request.form.get("knowledge_base", "").strip(),
                     request.form.get("version", "").strip(), decode_csv(upload.read()), labels,
                 )
-            return jsonify(result), 201
+            return JSONResponse(result, status_code=201)
         except governance.GovernanceConflict as exc:
             return error_response(str(exc), 409)
         except ValueError as exc:
             return error_response(str(exc))
 
     @app.get("/api/governance/rule-drafts")
-    def generate_rule_drafts():
+    def generate_rule_drafts(request: RequestData = Depends(read_request)):
         knowledge_base = request.args.get("knowledge_base", "").strip()
         try:
             with tag_store.database() as connection:
                 connection.execute("BEGIN")
-                return jsonify(governance.rule_drafts(
+                return JSONResponse(governance.rule_drafts(
                     connection, knowledge_base, tag_store.labels(connection=connection),
                 ))
         except ValueError as exc:
             return error_response(str(exc))
 
     @app.post("/api/governance/rule-drafts")
-    def enable_rule_drafts():
+    def enable_rule_drafts(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return error_response("请提供要启用的规则草稿")
@@ -3481,14 +3531,14 @@ def create_app(
                     connection, knowledge_base, version, payload.get("snapshot"),
                     payload.get("selected"), tag_store.labels(connection=connection),
                 )
-            return jsonify(result), 201
+            return JSONResponse(result, status_code=201)
         except governance.GovernanceConflict as exc:
             return error_response(str(exc), 409)
         except ValueError as exc:
             return error_response(str(exc))
 
-    @app.post("/api/batches/<batch_id>/publish")
-    def publish_asset_batch(batch_id):
+    @app.post("/api/batches/{batch_id}/publish")
+    def publish_asset_batch(batch_id, request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         publisher = str(payload.get("publisher") or "").strip()[:100]
         if not publisher:
@@ -3497,14 +3547,14 @@ def create_app(
             with tag_store.lock, tag_store.database() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 result = governance.publish(connection, batch_id, publisher, now_iso())
-            return jsonify({"batch": result})
+            return JSONResponse({"batch": result})
         except LookupError as exc:
             return error_response(str(exc), 404)
         except governance.GovernanceConflict as exc:
             return error_response(str(exc), 409)
 
-    @app.post("/api/batches/<batch_id>/protection/<int:record_id>")
-    def record_asset_protection(batch_id, record_id):
+    @app.post("/api/batches/{batch_id}/protection/{record_id:int}")
+    def record_asset_protection(batch_id, record_id, request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         operator = str(payload.get("operator") or "").strip()[:100]
         note = str(payload.get("note") or "").strip()[:1000]
@@ -3512,13 +3562,13 @@ def create_app(
             return error_response("请填写谁做的、做了什么")
         try:
             asset = tag_store.apply_asset_protection(batch_id, record_id, operator, note)
-            return jsonify({"governance": asset})
+            return JSONResponse({"governance": asset})
         except LookupError as exc:
             return error_response(str(exc), 404)
         except governance.GovernanceConflict as exc:
             return error_response(str(exc), 409)
 
-    def prepare_uploaded_table():
+    def prepare_uploaded_table(request: RequestData):
         upload = request.files.get("file")
         knowledge_base = request.form.get("knowledge_base", "").strip()
         if not upload or not knowledge_base:
@@ -3546,14 +3596,24 @@ def create_app(
             upload.read(), upload.filename or "", sheet=request.form.get("sheet") or None,
             header_row=int(header) if header else None,
             mapping=json_object("mapping"), defaults=json_object("defaults"),
+            table_defaults=json_object("table_defaults"), descriptions=json_object("descriptions"),
         )
+        if request.form.get("agent") == "1":
+            if pilot_mode:
+                raise ValueError("AI 分级助手仅在开发模式开放")
+            if preview["can_import"]:
+                with tag_store.database() as db:
+                    db.execute("BEGIN")
+                    scope = governance.policy_scope(db, knowledge_base)
+                preview["questions"] = batch_agent.prepare_questions(
+                    knowledge_base, rows, json_object("answers") or {}, scope)
         return knowledge_base, preview, rows
 
     @app.post("/api/batches/preview")
-    def preview_table_import():
+    def preview_table_import(request: RequestData = Depends(read_request)):
         try:
-            _, preview, _ = prepare_uploaded_table()
-            return jsonify(preview)
+            _, preview, _ = prepare_uploaded_table(request)
+            return JSONResponse(preview)
         except (ValueError, UnicodeError) as exc:
             return table_import_error(exc)
 
@@ -3562,23 +3622,55 @@ def create_app(
         preview = getattr(exc, "preview", None)
         if isinstance(preview, dict):
             payload["preview"] = preview
-        return jsonify(payload), 400
+        return JSONResponse(payload, status_code=400)
 
     @app.post("/api/batches/import")
-    def confirm_table_import():
+    def confirm_table_import(request: RequestData = Depends(read_request)):
         try:
-            knowledge_base, preview, rows = prepare_uploaded_table()
+            knowledge_base, preview, rows = prepare_uploaded_table(request)
             if not preview["can_import"]:
-                return jsonify({"error": "表格还有需要修正的地方，请先处理标出的错误。", "preview": preview}), 400
-            batch_id = tag_store.import_policy_batch(rows, knowledge_base, require_active_policy=True)
+                return JSONResponse({"error": "表格还有需要修正的地方，请先处理标出的错误。", "preview": preview}, status_code=400)
+            batch_id = tag_store.import_policy_batch(rows, knowledge_base, require_active_policy=True,
+                                                     agent_mode=request.form.get("agent") == "1")
         except (ValueError, UnicodeError) as exc:
             return table_import_error(exc)
-        return jsonify({
+        return JSONResponse({
             "batch_id": batch_id, "total": len(rows), "task": schedule_policy_batch(batch_id) or None,
-        }), 202
+        }, status_code=202)
+
+    @app.post("/api/batches/{batch_id}/agent-plan")
+    def agent_plan(batch_id: str, request: RequestData = Depends(read_request)):
+        payload = request.get_json(silent=True)
+        if pilot_mode or not isinstance(payload, dict) or not isinstance(payload.get("knowledge_base"), str):
+            return error_response("请在开发模式选择知识库")
+        try:
+            with tag_store.database() as db:
+                db.execute("BEGIN")
+                summary, _ = batch_agent.plan(tag_store, db, batch_id, payload["knowledge_base"])
+            return JSONResponse(summary)
+        except LookupError as exc:
+            return error_response(str(exc), 404)
+        except governance.GovernanceConflict as exc:
+            return error_response(str(exc), 409)
+
+    @app.post("/api/batches/{batch_id}/agent-confirm")
+    def agent_confirm(batch_id: str, request: RequestData = Depends(read_request)):
+        payload = request.get_json(silent=True)
+        if pilot_mode or not isinstance(payload, dict) or not isinstance(payload.get("knowledge_base"), str):
+            return error_response("请在开发模式选择知识库")
+        try:
+            updates = batch_agent.finish(tag_store, batch_id, payload, now_iso())
+        except LookupError as exc:
+            return error_response(str(exc), 404)
+        except governance.GovernanceConflict as exc:
+            return error_response(str(exc), 409)
+        except ValueError as exc:
+            return error_response(str(exc))
+        tasks = [schedule_review_update(token)["id"] for token in updates]
+        return JSONResponse({"batch_id": batch_id, "published": True, "task_ids": tasks})
 
     @app.post("/api/batches")
-    def import_policy_batch():
+    def import_policy_batch(request: RequestData = Depends(read_request)):
         upload = request.files.get("file")
         knowledge_base = request.form.get("knowledge_base", "").strip()
         if not upload or not knowledge_base:
@@ -3588,29 +3680,29 @@ def create_app(
             batch_id = tag_store.import_policy_batch(rows, knowledge_base)
         except (ValueError, UnicodeError) as exc:
             return error_response(str(exc))
-        return jsonify({
+        return JSONResponse({
             "batch_id": batch_id, "total": len(rows), "task": schedule_policy_batch(batch_id) or None,
-        }), 202
+        }, status_code=202)
 
-    @app.post("/api/batches/<batch_id>/retry")
+    @app.post("/api/batches/{batch_id}/retry")
     def retry_policy_batch(batch_id: str):
         if not tag_store.policy_batch_rows(batch_id):
             return error_response("批次不存在", 404)
-        return jsonify({"batch_id": batch_id, "task": schedule_policy_batch(batch_id) or None})
+        return JSONResponse({"batch_id": batch_id, "task": schedule_policy_batch(batch_id) or None})
 
-    @app.get("/api/batches/<batch_id>/export.csv")
+    @app.get("/api/batches/{batch_id}/export.csv")
     def export_policy_batch(batch_id: str):
         try:
             body = tag_store.export_policy_batch(batch_id)
         except LookupError as exc:
             return error_response(str(exc), 404)
         return Response(
-            body.encode("utf-8-sig"), mimetype="text/csv",
+            body.encode("utf-8-sig"), media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="tagloop-batch-{batch_id}.csv"'},
         )
 
     @app.post("/api/import/records")
-    def import_records():
+    def import_records(request: RequestData = Depends(read_request)):
         upload = request.files.get("file")
         if not upload:
             return error_response("请选择 CSV 文件")
@@ -3624,7 +3716,7 @@ def create_app(
                 rows,
                 knowledge_base=knowledge_base,
             )
-            return jsonify({"result": result, "state": enriched_state(), "task": schedule_history_analysis(result)})
+            return JSONResponse({"result": result, "state": enriched_state(), "task": schedule_history_analysis(result)})
         except ValueError as exc:
             return error_response(str(exc))
 
@@ -3699,8 +3791,8 @@ def create_app(
             review_task_ids[token] = task["id"]
             return task
 
-    @app.post("/api/records/<int:record_id>/review")
-    def review(record_id: int):
+    @app.post("/api/records/{record_id:int}/review")
+    def review(record_id: int, request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         label = str(payload.get("label", "")).strip()
         note = payload.get("note")
@@ -3724,10 +3816,10 @@ def create_app(
         state = enriched_state()
         if token:
             state["tasks"] = task_manager.list(limit=12)
-        return jsonify({"result": result, "state": state})
+        return JSONResponse({"result": result, "state": state})
 
-    @app.post("/api/batches/<batch_id>/bulk-review")
-    def bulk_review(batch_id: str):
+    @app.post("/api/batches/{batch_id}/bulk-review")
+    def bulk_review(batch_id: str, request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return error_response("请选择要确认的记录")
@@ -3753,10 +3845,10 @@ def create_app(
             token = item.pop("update_token")
             if token:
                 item["task"] = schedule_review_update(token)
-        return jsonify({**result, "state": enriched_state()})
+        return JSONResponse({**result, "state": enriched_state()})
 
-    @app.post("/api/records/<int:record_id>/reanalyze")
-    def record_reanalyze(record_id: int):
+    @app.post("/api/records/{record_id:int}/reanalyze")
+    def record_reanalyze(record_id: int, request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         engine = str(payload.get("engine", "fusion")).strip()
         try:
@@ -3776,7 +3868,7 @@ def create_app(
                 record_id,
                 result["prediction"],
             )
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": result,
                     "state": enriched_state(),
@@ -3799,7 +3891,7 @@ def create_app(
             )
             search_available = True
         except Exception:
-            app.logger.warning("Could not retrieve similar review cases", exc_info=True)
+            logger.warning("Could not retrieve similar review cases", exc_info=True)
             matches = []
             search_available = False
         by_id = {int(match["reference_id"]): match for match in matches}
@@ -3865,8 +3957,8 @@ def create_app(
             distinct.setdefault(key, case)
         return list(distinct.values())[:limit], search_available
 
-    @app.get("/api/records/<int:record_id>/similar")
-    def similar(record_id: int):
+    @app.get("/api/records/{record_id:int}/similar")
+    def similar(record_id: int, request: RequestData = Depends(read_request)):
         try:
             limit = max(1, min(int(request.args.get("limit", 5)), 10))
             with tag_store.database() as connection:
@@ -3882,7 +3974,7 @@ def create_app(
                     raise LookupError("记录不存在")
             if request.args.get("with_reason") == "1":
                 cases, search_available = similar_cases_with_reasons(target, min(limit, 2))
-                return jsonify({
+                return JSONResponse({
                     "record_id": record_id, "knowledge_base": target["knowledge_base"],
                     "cases": cases, "search_available": search_available,
                 })
@@ -3946,7 +4038,7 @@ def create_app(
             )
             conflict = len(votes) > 1 and agreement < 0.7
             recommend = bool(best_label and not conflict and agreement >= 0.7)
-            return jsonify(
+            return JSONResponse(
                 {
                     "record_id": record_id,
                     "knowledge_base": target["knowledge_base"],
@@ -3972,10 +4064,10 @@ def create_app(
 
     @app.get("/api/neural/status")
     def neural_status():
-        return jsonify(neural_status_snapshot())
+        return JSONResponse(neural_status_snapshot())
 
     @app.post("/api/neural/adapt")
-    def neural_adapt():
+    def neural_adapt(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         knowledge_base = str(
             payload.get("knowledge_base", "默认知识库")
@@ -3987,7 +4079,7 @@ def create_app(
             )
         try:
             result = neural_learner.adapt_domain(knowledge_base, samples)
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": result,
                     "state": enriched_state(),
@@ -3998,20 +4090,20 @@ def create_app(
 
     @app.get("/api/knowledge/status")
     def knowledge_status():
-        return jsonify(rag_service.status())
+        return JSONResponse(rag_service.status())
 
     @app.get("/api/knowledge/documents")
-    def knowledge_documents():
+    def knowledge_documents(request: RequestData = Depends(read_request)):
         knowledge_base = request.args.get("knowledge_base")
         result = {"documents": rag_service.list_documents(knowledge_base)}
         if knowledge_base:
             with tag_store.database() as connection:
                 rules = governance.active_rules(connection, knowledge_base)
                 result["asset_rules"] = {"version": rules["version"], "count": len(rules["rules"])}
-        return jsonify(result)
+        return JSONResponse(result)
 
     @app.post("/api/knowledge/documents")
-    def knowledge_document_create():
+    def knowledge_document_create(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         suggested_label = str(payload.get("suggested_label") or "").strip()
         if suggested_label and suggested_label not in tag_store.labels():
@@ -4029,7 +4121,7 @@ def create_app(
                 effective_date=payload.get("effective_date"),
                 external_id=payload.get("external_id"),
             )
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": result,
                     "state": enriched_state(),
@@ -4040,11 +4132,11 @@ def create_app(
         except Exception as exc:
             return error_response(f"知识文档入库失败：{exc}", 500)
 
-    @app.delete("/api/knowledge/documents/<int:document_id>")
+    @app.delete("/api/knowledge/documents/{document_id:int}")
     def knowledge_document_delete(document_id: int):
         try:
             rag_service.delete_document(document_id)
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": {"document_id": document_id, "deleted": True},
                     "state": enriched_state(),
@@ -4056,7 +4148,7 @@ def create_app(
             return error_response(f"知识文档删除失败：{exc}", 500)
 
     @app.post("/api/knowledge/search")
-    def knowledge_search():
+    def knowledge_search(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         query = str(payload.get("query", ""))
         knowledge_base = str(
@@ -4071,7 +4163,7 @@ def create_app(
                 limit=limit,
                 kinds=list(kinds),
             )
-            return jsonify({"result": result})
+            return JSONResponse({"result": result})
         except Exception as exc:
             return error_response(f"知识检索失败：{exc}", 500)
 
@@ -4102,7 +4194,7 @@ def create_app(
                 indexed += 1
             except Exception as exc:
                 errors.append({"record_id": row["id"], "error": str(exc)})
-        return jsonify(
+        return JSONResponse(
             {
                 "result": {
                     "indexed": indexed,
@@ -4116,7 +4208,7 @@ def create_app(
     def knowledge_sync_indexes():
         try:
             result = rag_service.sync_remote_indexes()
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": result,
                     "state": enriched_state(),
@@ -4129,7 +4221,7 @@ def create_app(
     def knowledge_reindex_all():
         try:
             result = rag_service.reindex_all()
-            return jsonify(
+            return JSONResponse(
                 {
                     "result": result,
                     "state": enriched_state(),
@@ -4139,7 +4231,7 @@ def create_app(
             return error_response(f"全量索引重建失败：{exc}", 500)
 
     @app.post("/api/reset")
-    def reset():
+    def reset(request: RequestData = Depends(read_request)):
         payload = request.get_json(silent=True) or {}
         if payload.get("confirmation") != "RESET":
             return error_response("请输入 RESET 确认清空")
@@ -4147,10 +4239,10 @@ def create_app(
             reason_reset_pending = reset_workspace_data()
             neural_learner.reset()
             rag_service.reset()
-        return jsonify({"state": enriched_state(), "reason_models_reset_pending": reason_reset_pending})
+        return JSONResponse({"state": enriched_state(), "reason_models_reset_pending": reason_reset_pending})
 
     @app.get("/api/export.csv")
-    def export():
+    def export(request: RequestData = Depends(read_request)):
         scope = request.args.get("scope", "review")
         if scope not in {"review", "all"}:
             return error_response("scope 必须是 review 或 all")
@@ -4158,11 +4250,11 @@ def create_app(
         filename = f"tagloop-{scope}-{datetime.now().strftime('%Y%m%d-%H%M')}.csv"
         return Response(
             body.encode("utf-8-sig"),
-            mimetype="text/csv",
+            media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
-    @app.get("/api/templates/<kind>.csv")
+    @app.get("/api/templates/{kind}.csv")
     def template(kind: str):
         if kind == "training":
             body = (
@@ -4184,13 +4276,9 @@ def create_app(
             return error_response("模板不存在", 404)
         return Response(
             body.encode("utf-8-sig"),
-            mimetype="text/csv",
+            media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{kind}-template.csv"'},
         )
-
-    @app.errorhandler(413)
-    def too_large(_error):
-        return error_response("文件超过 8 MB", 413)
 
     with tag_store.database() as connection:
         pending_reviews = connection.execute(
@@ -4209,6 +4297,13 @@ def create_app(
     for batch in interrupted_batches:
         schedule_policy_batch(batch["batch_id"], retry_failed=False)
 
+    # Flask supplied HEAD for every GET. Keep those probes as native routes,
+    # hidden from OpenAPI to avoid duplicate operation IDs for GET/HEAD.
+    for route in list(app.routes):
+        if isinstance(route, APIRoute) and "GET" in route.methods:
+            app.add_api_route(route.path, route.endpoint, methods=["HEAD"],
+                              name=f"{route.name}_head", include_in_schema=False)
+
     return app
 
 
@@ -4218,7 +4313,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=4174)
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
-    create_app().run(host=args.host, port=args.port, debug=args.debug, use_reloader=False)
+    if (ROOT / ".venv-ml").is_dir():
+        os.environ.setdefault("TAGLOOP_BGE_URL", "http://127.0.0.1:4182")
+    uvicorn.run(create_app(), host=args.host, port=args.port,
+                log_level="debug" if args.debug else "info")
 
 
 if __name__ == "__main__":

@@ -149,6 +149,67 @@ class RetrievalTests(unittest.TestCase):
             self.assertTrue(all("bm25_score" in item for item in results))
             self.assertTrue(all("vector_rank" not in item for item in results))
 
+    def test_keyword_search_retains_documents_across_encoder_modes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            database = Path(temp) / "rag.sqlite3"
+            embedded = RAGKnowledgeService(database, fake_encoder, bm25_url="", dense_url="")
+            keyword = RAGKnowledgeService(database, None, encoder_id="keyword-only", bm25_url="", dense_url="")
+            for service, title, base in (
+                (embedded, "常规客户分级制度", "CRM"),
+                (keyword, "离线补充条款", "CRM"),
+                (keyword, "其他库客户条款", "另一知识库"),
+            ):
+                service.add_document(title=title, content="客户手机号用于售后回访。", knowledge_base=base)
+            for service in (keyword, embedded):
+                with self.subTest(encoder=service.encoder_id):
+                    hits = service.search("客户手机号售后回访", "CRM", kinds=["policy"])
+                    lexical_titles = {item["metadata"]["title"] for item in hits if "bm25_rank" in item}
+                    self.assertEqual(lexical_titles, {"常规客户分级制度", "离线补充条款"})
+                    self.assertTrue(all(item["knowledge_base"] == "CRM" for item in hits))
+                    self.assertFalse(any("vector_rank" in item for item in hits
+                                         if item["metadata"]["title"] == "离线补充条款"))
+
+    def test_future_policy_does_not_displace_effective_policy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            database = Path(temp) / "rag.sqlite3"
+            service = RAGKnowledgeService(database, fake_encoder, bm25_url="", dense_url="")
+            for index in range(22):
+                service.add_document(title=f"未来版本 {index}", content="客户手机号用于售后回访。",
+                                     knowledge_base="CRM", effective_date="2999-01-01")
+            service.add_document(title="当前版本", content="客户手机号用于售后回访。",
+                                 knowledge_base="CRM", effective_date="2000-01-01")
+            service.index_case(record_id=1, text="客户手机号用于售后回访。", human_label="L3 敏感", knowledge_base="CRM")
+            keyword = RAGKnowledgeService(database, None, bm25_url="", dense_url="")
+            for current in (service, keyword):
+                with self.subTest(encoder=current.encoder is not None):
+                    hits = current.search("客户手机号售后回访", "CRM", limit=5)
+                    self.assertEqual({item["kind"] for item in hits}, {"policy", "case"})
+                    self.assertEqual([item["metadata"]["title"] for item in hits if item["kind"] == "policy"],
+                                     ["当前版本"])
+
+    def test_stale_remote_policy_results_fall_back_to_current_local_policy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            service = RAGKnowledgeService(Path(temp) / "rag.sqlite3", fake_encoder, bm25_url="", dense_url="")
+            service.add_document(title="现行条款", content="客户手机号用于售后回访。",
+                                 knowledge_base="CRM", external_id="current", version="v1")
+            prior = service.search("客户手机号售后回访", "CRM", kinds=["policy"])
+            service.add_document(title="现行条款", content="客户手机号仅用于订单核对。",
+                                 knowledge_base="CRM", external_id="current", version="v2")
+
+            class StaleIndex:
+                def search(self, *args, **kwargs):
+                    return prior
+
+                search_bm25 = search
+
+            service.dense_backend = StaleIndex()
+            service.bm25_backend = StaleIndex()
+            hits = service.search("客户手机号订单核对", "CRM", kinds=["policy"])
+            self.assertEqual([item["metadata"]["version"] for item in hits], ["v2"])
+            self.assertEqual(hits[0]["text"], "客户手机号仅用于订单核对。")
+            self.assertIn("bm25_rank", hits[0])
+            self.assertIn("vector_rank", hits[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from fastapi.testclient import TestClient
+
 
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
@@ -37,7 +39,7 @@ class RunningJevEngine(JevDecisionEngine):
 def wait_for_task(client, task):
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
-        task = client.get(f"/api/tasks/{task['id']}").get_json()["task"]
+        task = client.get(f"/api/tasks/{task['id']}").json()["task"]
         if task["status"] == "completed":
             return task["result"]
         if task["status"] == "failed":
@@ -47,18 +49,18 @@ def wait_for_task(client, task):
 
 
 def import_batch(client, source, knowledge_base):
-    response = client.post("/api/batches", data={
-        "file": (io.BytesIO(source), "spot_check_20.csv"),
-        "knowledge_base": knowledge_base,
-    })
-    assert response.status_code == 202, response.get_json()
-    return response.get_json()
+    response = client.post(
+        "/api/batches", data={"knowledge_base": knowledge_base},
+        files={"file": ("spot_check_20.csv", source, "text/csv")},
+    )
+    assert response.status_code == 202, response.json()
+    return response.json()
 
 
 def export_batch(client, batch_id):
     response = client.get(f"/api/batches/{batch_id}/export.csv")
-    assert response.status_code == 200, response.get_json()
-    return list(csv.DictReader(io.StringIO(response.data.decode("utf-8-sig"))))
+    assert response.status_code == 200, response.json()
+    return list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
 
 
 def check_round_trip(client, run_dir, knowledge_base):
@@ -75,10 +77,10 @@ def check_round_trip(client, run_dir, knowledge_base):
     assert duplicate["batch_id"] == batch_id and duplicate["task"] is None
     assert all(not row["final_label"] for row in export_batch(client, batch_id))
 
-    query = client.get(f"/api/records?batch_id={batch_id}&page_size=100").get_json()
+    query = client.get(f"/api/records?batch_id={batch_id}&page_size=100").json()
     assert query["total"] == len(input_rows) == len(query["items"])
-    bulk = client.get(f"/api/records?batch_id={batch_id}&status=bulk&page_size=100").get_json()
-    individual = client.get(f"/api/records?batch_id={batch_id}&status=individual&page_size=100").get_json()
+    bulk = client.get(f"/api/records?batch_id={batch_id}&status=bulk&page_size=100").json()
+    individual = client.get(f"/api/records?batch_id={batch_id}&status=individual&page_size=100").json()
     bulk_ids = {row["id"] for row in bulk["items"]}
     individual_ids = {row["id"] for row in individual["items"]}
     assert bulk_ids and individual_ids and not bulk_ids.intersection(individual_ids)
@@ -90,8 +92,8 @@ def check_round_trip(client, run_dir, knowledge_base):
         "items": selection,
         "reviewer": reviewer,
     })
-    assert response.status_code == 200, response.get_json()
-    saved = response.get_json()
+    assert response.status_code == 200, response.json()
+    saved = response.json()
     assert {row["id"] for row in saved["accepted"]} == bulk_ids and not saved["skipped"]
     for row in saved["accepted"]:
         assert wait_for_task(client, row["task"])["rag_indexed"]
@@ -106,8 +108,8 @@ def check_round_trip(client, run_dir, knowledge_base):
             "reviewer": reviewer,
             "note": "测试回填使用样本清单中的已知标签。" if changed else "",
         })
-        assert response.status_code == 200, response.get_json()
-        result = wait_for_task(client, response.get_json()["result"]["task"])
+        assert response.status_code == 200, response.json()
+        result = wait_for_task(client, response.json()["result"]["task"])
         assert result["rag_indexed"]
 
     rows = export_batch(client, batch_id)
@@ -165,7 +167,8 @@ def main():
             root / "neural_adapters", bge.embed_texts, encoder_id="bge-base-zh-768"
         )
         app = create_app(store, jev_engine=jev, neural_learner=learner, rag_service=rag)
-        check_round_trip(app.test_client(), args.run_dir, manifest["knowledge_base"])
+        with TestClient(app) as client:
+            check_round_trip(client, args.run_dir, manifest["knowledge_base"])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests.http_client import APIClient
 from src.app import TagStore, create_app
 from tests.test_app import FakeJevEngine, FakeNeuralLearner, FakeRAGService, rag_encoder
 from src.retrieval import RAGKnowledgeService
@@ -38,10 +39,10 @@ class ServiceOutageTests(unittest.TestCase):
 
     def client(self, rag=None):
         with patch.dict(os.environ, {"TAGLOOP_BGE_URL": "", "TAGLOOP_PILOT": "0"}):
-            return create_app(
+            return APIClient(create_app(
                 self.store, jev_engine=FakeJevEngine(), neural_learner=self.neural,
                 rag_service=rag or self.rag,
-            ).test_client()
+            ))
 
     def new_record(self):
         return self.store.add_analyzed_document(
@@ -52,26 +53,26 @@ class ServiceOutageTests(unittest.TestCase):
     def test_state_survives_model_and_search_status_failures(self):
         client = self.client(UnavailableStatusRag())
         response = client.get("/api/state")
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertFalse(response.json["engines"]["neural"]["available"])
-        self.assertFalse(response.json["engines"]["neural"]["running"])
-        self.assertTrue(response.json["engines"]["neural"]["error"])
-        self.assertFalse(response.json["engines"]["rag"]["available"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(response.json()["engines"]["neural"]["available"])
+        self.assertFalse(response.json()["engines"]["neural"]["running"])
+        self.assertTrue(response.json()["engines"]["neural"]["error"])
+        self.assertFalse(response.json()["engines"]["rag"]["available"])
         self.assertEqual(client.get("/health").status_code, 200)
 
     def test_jev_outage_is_reported_without_losing_health_endpoint(self):
         with patch.dict(os.environ, {"TAGLOOP_BGE_URL": "", "TAGLOOP_PILOT": "0"}):
             jev = FakeJevEngine()
-            client = create_app(
+            client = APIClient(create_app(
                 self.store, jev_engine=jev, neural_learner=FakeNeuralLearner(), rag_service=self.rag,
-            ).test_client()
+            ))
         with patch.object(jev, "status", side_effect=ConnectionError("本地判断离线")):
             response = client.get("/api/state")
             self.assertEqual(response.status_code, 200)
-            self.assertFalse(response.json["engines"]["jev"]["running"])
+            self.assertFalse(response.json()["engines"]["jev"]["running"])
             health = client.get("/health")
             self.assertEqual(health.status_code, 200)
-            self.assertFalse(health.json["jev_running"])
+            self.assertFalse(health.json()["jev_running"])
 
     def test_running_bge_service_is_reported_offline_after_connection_loss(self):
         offline = False
@@ -96,15 +97,15 @@ class ServiceOutageTests(unittest.TestCase):
         with patch.dict(os.environ, {
             "TAGLOOP_BGE_URL": "http://127.0.0.1:4182", "TAGLOOP_PILOT": "0",
         }), patch("src.app.HTTPBGEAdapter", ToggleBge):
-            client = create_app(
+            client = APIClient(create_app(
                 self.store, jev_engine=FakeJevEngine(), rag_service=self.rag,
-            ).test_client()
-        self.assertTrue(client.get("/api/state").json["engines"]["bge"]["running"])
+            ))
+        self.assertTrue(client.get("/api/state").json()["engines"]["bge"]["running"])
         offline = True
         response = client.get("/api/state")
         self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.json["engines"]["bge"]["running"])
-        self.assertFalse(response.json["engines"]["neural"]["available"])
+        self.assertFalse(response.json()["engines"]["bge"]["running"])
+        self.assertFalse(response.json()["engines"]["neural"]["available"])
         self.assertEqual(set(status_timeouts), {3.0})
 
     def test_individual_review_returns_saved_result_and_finishes_index_job(self):
@@ -114,15 +115,29 @@ class ServiceOutageTests(unittest.TestCase):
             response = client.post(f"/api/records/{record_id}/review", json={
                 "label": "L2 内部", "reviewer": "验收审核员",
             })
-            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.status_code, 200, response.content)
             self.assertTrue(self.store.get_record(record_id)["reviewed"])
-            task = response.json["result"]["task"]
+            task = response.json()["result"]["task"]
             self.assertTrue(wait_for_task(client, task)["rag_indexed"])
             learn.assert_not_called()
         with self.store.database() as connection:
             self.assertEqual(connection.execute(
                 "SELECT indexed FROM review_updates WHERE record_id=?", (record_id,),
             ).fetchone()["indexed"], 1)
+
+    def test_backend_can_connect_to_bge_after_starting_without_it(self):
+        bge_health = {"running": True, "base_model": "BGE", "embedding_dim": 768}
+        with patch.dict(os.environ, {"TAGLOOP_BGE_URL": "http://127.0.0.1:4182", "TAGLOOP_PILOT": "0"}), \
+                patch("src.app.HTTPBGEAdapter.health", return_value=None) as health, \
+                patch("src.app.HTTPBGEAdapter.status", return_value={"running": True, "available": True, "domains": []}):
+            client = APIClient(create_app(self.store, jev_engine=FakeJevEngine(), rag_service=self.rag))
+            self.assertFalse(client.get("/api/state").json()["engines"]["bge"]["running"])
+            self.assertEqual(client.post("/api/engine/connect-bge").status_code, 503)
+            health.return_value = bge_health
+            self.assertEqual(client.post("/api/engine/connect-bge").status_code, 200)
+            engines = client.get("/api/state").json()["engines"]
+            self.assertTrue(engines["bge"]["running"])
+            self.assertTrue(engines["neural"]["running"])
 
     def test_bulk_review_survives_optional_model_outage(self):
         rag = RAGKnowledgeService(self.store.db_path, rag_encoder)
@@ -145,21 +160,21 @@ class ServiceOutageTests(unittest.TestCase):
         submitted = client.post("/api/batches", data={
             "knowledge_base": "CRM", "file": (BytesIO(inventory.encode()), "inventory.csv"),
         })
-        self.assertEqual(submitted.status_code, 202, submitted.data)
-        wait_for_task(client, submitted.json["task"])
-        batch = submitted.json["batch_id"]
-        record = client.get(f"/api/records?batch_id={batch}&status=bulk").json["items"][0]
+        self.assertEqual(submitted.status_code, 202, submitted.content)
+        wait_for_task(client, submitted.json()["task"])
+        batch = submitted.json()["batch_id"]
+        record = client.get(f"/api/records?batch_id={batch}&status=bulk").json()["items"][0]
         with patch.object(self.neural, "learn", return_value={"available": False, "skipped": True}):
             reviewed = client.post(f"/api/batches/{batch}/bulk-review", json={
                 "items": [{"id": record["id"], "token": record["bulk_review_token"]}],
                 "reviewer": "验收审核员",
             })
-            self.assertEqual(reviewed.status_code, 200, reviewed.data)
-            self.assertFalse(reviewed.json["skipped"])
-            self.assertTrue(wait_for_task(client, reviewed.json["accepted"][0]["task"])["rag_indexed"])
+            self.assertEqual(reviewed.status_code, 200, reviewed.content)
+            self.assertFalse(reviewed.json()["skipped"])
+            self.assertTrue(wait_for_task(client, reviewed.json()["accepted"][0]["task"])["rag_indexed"])
         export = client.get(f"/api/batches/{batch}/export.csv")
         self.assertEqual(export.status_code, 200)
-        self.assertIn("L1 公开", export.data.decode("utf-8-sig"))
+        self.assertIn("L1 公开", export.content.decode("utf-8-sig"))
 
     def test_failed_index_can_resume_without_training(self):
         client = self.client()
@@ -168,17 +183,17 @@ class ServiceOutageTests(unittest.TestCase):
         with patch.object(self.neural, "learn", return_value={"available": False, "skipped": True}) as learn:
             with patch.object(self.rag, "index_case", side_effect=ConnectionError("暂时无法更新")):
                 response = client.post(f"/api/records/{record_id}/review", json=payload)
-                self.assertEqual(response.status_code, 200, response.data)
-                task_id = response.json["result"]["task"]["id"]
+                self.assertEqual(response.status_code, 200, response.content)
+                task_id = response.json()["result"]["task"]["id"]
                 for _ in range(200):
-                    task = client.get(f"/api/tasks/{task_id}").json["task"]
+                    task = client.get(f"/api/tasks/{task_id}").json()["task"]
                     if task["status"] in {"completed", "failed"}:
                         break
                     time.sleep(0.01)
                 self.assertEqual(task["status"], "failed", task)
             retried = client.post(f"/api/records/{record_id}/review", json=payload)
-            self.assertEqual(retried.status_code, 200, retried.data)
-            self.assertTrue(wait_for_task(client, retried.json["result"]["task"])["rag_indexed"])
+            self.assertEqual(retried.status_code, 200, retried.content)
+            self.assertTrue(wait_for_task(client, retried.json()["result"]["task"])["rag_indexed"])
             learn.assert_not_called()
 
 

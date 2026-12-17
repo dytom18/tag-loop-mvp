@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.http_client import APIClient
 from src.app import TagStore, create_app
 from src.reason_client import ReasonLearningError
 from tests.test_app import FakeJevEngine, FakeNeuralLearner, FakeRAGService
@@ -59,13 +60,13 @@ class ReasonIntegrationTests(unittest.TestCase):
 
     def client(self, **kwargs):
         with patch.dict(os.environ, {"TAGLOOP_BGE_URL": ""}):
-            return create_app(
+            return APIClient(create_app(
                 self.store,
                 jev_engine=FakeJevEngine(),
                 neural_learner=FakeNeuralLearner(),
                 rag_service=FakeRAGService(),
                 **kwargs,
-            ).test_client()
+            ))
 
     def record(self, text, *, knowledge_base=None, note=None, reviewer="审核员", label=None):
         record = self.store.add_analyzed_document(
@@ -95,10 +96,10 @@ class ReasonIntegrationTests(unittest.TestCase):
 
     def train_and_wait(self, client, expected_status="completed"):
         response = client.post("/api/tasks/train-reason-model", json={"knowledge_base": self.kb})
-        self.assertEqual(response.status_code, 202, response.json)
-        task_id = response.json["task"]["id"]
+        self.assertEqual(response.status_code, 202, response.json())
+        task_id = response.json()["task"]["id"]
         for _ in range(200):
-            task = client.get(f"/api/tasks/{task_id}").json["task"]
+            task = client.get(f"/api/tasks/{task_id}").json()["task"]
             if task["status"] not in {"queued", "running"}:
                 break
             time.sleep(0.01)
@@ -120,9 +121,9 @@ class ReasonIntegrationTests(unittest.TestCase):
 
         response = client.get("/api/reason-model/status", query_string={"knowledge_base": self.kb})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["training_samples"], 2)
-        self.assertEqual(response.json["model"]["status"], "unavailable")
-        self.assertNotIn("这是人工理由甲", response.get_data(as_text=True))
+        self.assertEqual(response.json()["training_samples"], 2)
+        self.assertEqual(response.json()["model"]["status"], "unavailable")
+        self.assertNotIn("这是人工理由甲", response.text)
 
     def test_background_job_trains_on_human_reason_target_and_approved_label(self):
         learner = RecordingReasonLearner()
@@ -179,10 +180,10 @@ class ReasonIntegrationTests(unittest.TestCase):
         previous = self.store.get_record(record_id)
 
         response = client.post(f"/api/records/{record_id}/suggest-reason", json={"label": "L4 核心"})
-        self.assertEqual(response.status_code, 200, response.json)
-        self.assertEqual(response.json["label"], "L2 内部")
-        self.assertEqual(response.json["suggestion"]["source"], "learned_reason_model")
-        self.assertEqual(response.json["suggestion"]["reason"], "已确认访问范围，应按内部信息管理。")
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertEqual(response.json()["label"], "L2 内部")
+        self.assertEqual(response.json()["suggestion"]["source"], "learned_reason_model")
+        self.assertEqual(response.json()["suggestion"]["reason"], "已确认访问范围，应按内部信息管理。")
         domain, evidence = learner.generated[-1]
         self.assertEqual((domain, evidence["text"], evidence["label"]), (self.kb, "值班联系人岗位", "L2 内部"))
         self.assertNotIn("人工只允许内部查看", json.dumps(evidence, ensure_ascii=False))
@@ -197,7 +198,7 @@ class ReasonIntegrationTests(unittest.TestCase):
 
         with self.assertLogs(level="ERROR"):
             response = client.post(f"/api/records/{record_id}/suggest-reason")
-        self.assertEqual(response.status_code, 503, response.json)
+        self.assertEqual(response.status_code, 503, response.json())
         self.assertEqual(self.store.get_record(record_id), previous)
 
     def test_untrained_model_returns_actionable_status(self):
@@ -207,8 +208,8 @@ class ReasonIntegrationTests(unittest.TestCase):
         record_id = self.record("内部会议通知")
 
         response = client.post(f"/api/records/{record_id}/suggest-reason")
-        self.assertEqual(response.status_code, 409, response.json)
-        self.assertEqual(response.json["code"], "not_trained")
+        self.assertEqual(response.status_code, 409, response.json())
+        self.assertEqual(response.json()["code"], "not_trained")
 
     def test_replacing_existing_workspace_also_clears_reason_model(self):
         learner = RecordingReasonLearner()
@@ -217,7 +218,7 @@ class ReasonIntegrationTests(unittest.TestCase):
         self.record("已有工作区记录")
 
         response = client.post("/api/demo/long-text", json={"confirmation": "RESET"})
-        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.status_code, 200, response.json())
         self.assertEqual(learner.status(self.kb)["status"], "not_trained")
 
     def test_reset_preserves_usability_without_reusing_old_reason_models(self):
@@ -228,11 +229,11 @@ class ReasonIntegrationTests(unittest.TestCase):
         record_id = self.record("应清空的记录")
 
         response = client.post("/api/reset", json={"confirmation": "RESET"})
-        self.assertEqual(response.status_code, 200, response.json)
-        self.assertTrue(response.json["reason_models_reset_pending"])
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertTrue(response.json()["reason_models_reset_pending"])
         self.assertEqual(client.get(f"/api/records/{record_id}").status_code, 404)
         status_url = "/api/reason-model/status"
-        pending = client.get(status_url, query_string={"knowledge_base": self.kb}).json["model"]
+        pending = client.get(status_url, query_string={"knowledge_base": self.kb}).json()["model"]
         self.assertFalse(pending["ready"])
         self.assertEqual(pending["sample_count"], 0)
         new_id = self.record("新工作区记录")

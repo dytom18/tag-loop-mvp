@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
+from tests.http_client import APIClient
 from src.app import TagStore, create_app
 from src.services.bge_service import create_app as create_bge_app, _domain_key
 from tests.test_app import FakeJevEngine, FakeNeuralLearner, FakeRAGService
@@ -93,7 +94,7 @@ class ModelExportProxyTests(unittest.TestCase):
         root = Path(self.temp.name)
         store = self.store = TagStore(root / 'test.sqlite3', root / 'model.joblib')
         with patch.dict(os.environ, {'TAGLOOP_PILOT': '0', 'TAGLOOP_BGE_URL': 'http://127.0.0.1:4182'}), patch('src.bge_adapter.HTTPBGEAdapter.health', return_value=None):
-            self.client = create_app(store, jev_engine=FakeJevEngine(), neural_learner=FakeNeuralLearner(), rag_service=FakeRAGService()).test_client()
+            self.client = APIClient(create_app(store, jev_engine=FakeJevEngine(), neural_learner=FakeNeuralLearner(), rag_service=FakeRAGService()))
 
     def test_proxy_exports_selected_library_and_cleans_temporary_file(self):
         captured = []
@@ -104,7 +105,7 @@ class ModelExportProxyTests(unittest.TestCase):
         with patch('src.bge_adapter.HTTPBGEAdapter.download_export', download):
             response = self.client.get('/api/models/export?knowledge_base=CRM&model_version=1.0.0&rule_version=v1', buffered=True)
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.data, b'ZIP fixture')
+            self.assertEqual(response.content, b'ZIP fixture')
             response.close()
         self.assertFalse(captured[0].exists())
 
@@ -117,8 +118,8 @@ class ModelExportProxyTests(unittest.TestCase):
         with patch('src.bge_adapter.HTTPBGEAdapter.export_status', side_effect=ConnectionError('offline')):
             response = self.client.get('/api/models/export/status?knowledge_base=CRM')
             self.assertEqual(response.status_code, 200)
-            self.assertFalse(response.json['classification']['ready'])
-            self.assertFalse(response.json['reason']['portable'])
+            self.assertFalse(response.json()['classification']['ready'])
+            self.assertFalse(response.json()['reason']['portable'])
 
     def test_failed_download_cleans_partial_file(self):
         captured = []
@@ -136,8 +137,8 @@ class ModelExportProxyTests(unittest.TestCase):
         status = {'classification': {'ready': True, 'portable': True}, 'reason': {'ready': True, 'portable': True}}
         with patch('src.bge_adapter.HTTPBGEAdapter.export_status', return_value=status), patch('src.bge_adapter.HTTPBGEAdapter.download_export') as download:
             response = self.client.get('/api/models/export/status?knowledge_base=CRM')
-            self.assertFalse(response.json['reason']['ready'])
-            self.assertFalse(response.json['reason']['portable'])
+            self.assertFalse(response.json()['reason']['ready'])
+            self.assertFalse(response.json()['reason']['portable'])
             response = self.client.get('/api/models/export?knowledge_base=CRM&kind=reason&model_version=1.0.0&rule_version=v1')
             self.assertEqual(response.status_code, 409)
             download.assert_not_called()

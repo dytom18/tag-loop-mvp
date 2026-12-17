@@ -6,21 +6,25 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
+import re
 import threading
 from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import uvicorn
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_STORED
 from starlette.background import BackgroundTask
 
 from ..reason_learning import ReasonLearner, ReasonLearningError
+from ..bge_adapter import ENTERPRISE_HEAD_PROFILES
+from .tool_planner import LocalToolPlanner, PlanRequest
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +32,8 @@ BASE_MODEL = "BAAI/bge-base-zh-v1.5"
 EMBEDDING_DIMENSION = 768
 MODEL_ROOT = ROOT / "models" / "setfit"
 BGE_CACHE = ROOT / "models" / "bge"
+EXPERIMENT_BUNDLE = ROOT / "models" / "experiments" / "public-enterprise-heads-20261210" / "bundle"
+EXPERIMENT_TASKS = ("business_category", "sensitivity")
 
 
 def _now() -> str:
@@ -99,6 +105,131 @@ class ReasonGenerateRequest(BaseModel):
 
 class ReasonResetRequest(BaseModel):
     confirm: Literal[True]
+
+
+class EnterpriseTrialRequest(BaseModel):
+    profile: Literal["general", "crm", "hr", "fin"]
+    text: str = Field(min_length=1, max_length=4000)
+
+
+def recruitment_contact_features(text: str) -> tuple[int, int, int, int]:
+    """Evidence about recruiting contacts, used solely by the experimental HR head."""
+    if not re.search(r"招聘|应聘|求职|面试|招募|候选|复试|校招|秋招|录用", text):
+        return (0, 0, 0, 0)
+    contact = re.search(r"电话|手机|联络(?:号码|方式)|联系(?:方式|号码)|邮箱|邮件地址|电邮|呼叫号码", text)
+    person = re.search(r"候选人?|应聘者?|求职者?|报名人|报名者|被评|申请者?|申请人|面试者|作答者|投递人|笔试参加人", text)
+    corporate = re.search(r"总机|服务(?:热)?线|对公|单位(?:统一|咨询|联系)|(?:公司|企业|组织方).{0,10}(?:热线|分机|号码|电话|邮箱)", text)
+    visible_to_public = bool(re.search(r"已.{0,5}(?:公开|公示|发布)|对外发布|办公官网|面向公众|面向社会|公众可|对外公示|官方网站|公开招聘热线", text))
+    visible_to_public &= not bool(re.search(r"未公开|未.{0,3}(?:公示|对外发布)|待公开", text))
+    empty_or_removed = re.search(
+        r"空白|未填写|未填充|没有装入|仅为字段|只是字段|实填信息为空|从未填写|所有行均为空|"
+        r"虚构|样例号码|假的|无法回查|无法还原|无法关联|不可逆去标识|"
+        r"(?:不含|无|没有|未附|不提供|不附|不记|不带)[^，。；]{0,16}(?:姓名|电话号码|号码|联系方式|手机号|个人(?:信息|数据|行|资料)|原始材料)|"
+        r"(?:号码|电话|联系方式|邮箱)[^，。；]{0,10}(?:已|均已|已经)(?:删除|移除|去除)", text,
+    )
+    identified_despite_removal = re.search(r"(?:但|却|仍)[^，。；]{0,25}(?:保留|包含|附|能|可).{0,18}(?:号码|电话|手机|邮箱|本人)", text)
+    missing_facts = re.search(r"是否|尚未核实|无法确认|无法判断|不清楚|还没确认|不能判断|看不出", text)
+    actual_record = re.search(r"评语|评分|面评|反馈|测评|点评|笔试|作业|核对|联系方式|通知|保留|真实|私人|名册|逐人|逐条|可见|每位|各自", text)
+    personal = bool(contact and person and actual_record and not missing_facts and
+                    (identified_despite_removal or (not corporate and not empty_or_removed)))
+    empty = bool(empty_or_removed and not identified_despite_removal)
+    public_corporate = bool(corporate and visible_to_public)
+    core = bool(re.search(
+        r"生产.{0,14}(?:密钥|根凭证|主(?:访问)?凭证|管理员.{0,6}凭证)|"
+        r"(?:快照|备份|全库归档|全量|恢复集).{0,30}(?:所有|全集团|全量|实名|证件|身份)|"
+        r"(?:全集团|整个集团).{0,25}(?:恢复|备份|全量)|尚未.{0,8}(?:披露|公布).{0,22}(?:重组|收购|控制权)", text,
+    ))
+    return tuple(map(int, (personal, empty, public_corporate, core)))
+
+
+def add_recruitment_features(vectors, texts):
+    import numpy as np
+
+    evidence = np.asarray([recruitment_contact_features(text) for text in texts], dtype=np.float32)
+    return np.concatenate((vectors, 0.55 * evidence), axis=1)
+
+
+class EnterpriseHeadExperiment:
+    """Load the exact bundle encoder lazily, outside the regular BGE inference path."""
+
+    def __init__(self, bundle: Path):
+        self.bundle = bundle.resolve()
+        self.lock = threading.Lock()
+        self.loaded = None
+
+    def manifest(self):
+        manifest = json.loads((self.bundle / "manifest.json").read_text(encoding="utf-8"))
+        if (not isinstance(manifest, dict) or manifest.get("base_model") != BASE_MODEL
+                or manifest.get("embedding_dimension") != EMBEDDING_DIMENSION
+                or manifest.get("profiles") != list(ENTERPRISE_HEAD_PROFILES) or not manifest.get("version")):
+            raise ValueError("实验模型清单不兼容")
+        required = {"encoder/model.safetensors", "encoder/config.json", "encoder/modules.json"}
+        required.update(f"heads/{profile}/{task}.joblib"
+                        for profile in ENTERPRISE_HEAD_PROFILES for task in EXPERIMENT_TASKS)
+        files = manifest.get("files")
+        if not isinstance(files, dict) or not required.issubset(files) or not all(
+            (self.bundle / path).is_file() for path in required
+        ):
+            raise ValueError("实验模型缺少文件")
+        return manifest
+
+    def status(self):
+        try:
+            manifest = self.manifest()
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {"available": False, "message": "找不到完整的企业分类实验包，请检查实验模型目录。"}
+        return {
+            "available": True,
+            "version": manifest["version"],
+            "profiles": [{"id": key, "label": name} for key, name in ENTERPRISE_HEAD_PROFILES.items()],
+        }
+
+    def load(self):
+        import joblib
+        from sentence_transformers import SentenceTransformer
+
+        manifest = self.manifest()
+        for relative, expected in manifest["files"].items():
+            path = (self.bundle / relative).resolve()
+            if not path.is_relative_to(self.bundle):
+                raise ValueError("实验模型文件位置不正确")
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                    raise ValueError("实验模型文件校验失败")
+        encoder = SentenceTransformer(str(self.bundle / "encoder"), device="cpu", local_files_only=True,
+                                      trust_remote_code=False)
+        if encoder.get_embedding_dimension() != EMBEDDING_DIMENSION:
+            raise ValueError("实验编码器维度不匹配")
+        heads = {}
+        recruitment_evidence = manifest.get("hr_recruitment_features") == 1
+        for profile in ENTERPRISE_HEAD_PROFILES:
+            for task in EXPERIMENT_TASKS:
+                head = joblib.load(self.bundle / "heads" / profile / f"{task}.joblib")
+                features = EMBEDDING_DIMENSION + (4 if recruitment_evidence and (profile, task) == ("hr", "sensitivity") else 0)
+                if head.n_features_in_ != features or len(head.classes_) < 2:
+                    raise ValueError("实验分类头不兼容")
+                heads[profile, task] = head
+        return manifest["version"], encoder, heads, recruitment_evidence
+
+    def predict(self, profile: str, text: str):
+        with self.lock:
+            if self.loaded is None:
+                self.loaded = self.load()
+            version, encoder, heads, recruitment_evidence = self.loaded
+            vector = encoder.encode([text], normalize_embeddings=True, show_progress_bar=False)
+        result = {"profile": profile, "model_version": version, "review_required": True}
+        for task in EXPERIMENT_TASKS:
+            head = heads[profile, task]
+            features = add_recruitment_features(vector, [text]) if recruitment_evidence and (profile, task) == ("hr", "sensitivity") else vector
+            ranked = sorted(zip(head.classes_, head.predict_proba(features)[0]), key=lambda item: item[1], reverse=True)
+            label, score = ranked[0]
+            score = float(score)
+            margin = score - float(ranked[1][1])
+            result[task] = {
+                "label": str(label), "score": score, "margin": margin,
+                "low_confidence": score < 0.55 or margin < 0.08,
+            }
+        return result
 
 
 class BGEAdapterService:
@@ -294,29 +425,37 @@ class BGEAdapterService:
     def adapt(self, request: AdaptRequest) -> dict:
         import joblib
 
-        domain = self._load_domain(request.domain)
-        if domain is None:
-            raise ValueError("该知识库还没有 SetFit 模型，请先执行 fit")
         new_samples = [
             {"text": item.text.strip(), "label": item.label.strip()}
             for item in request.samples
             if item.text.strip() and item.label.strip()
         ]
-        if not new_samples:
-            raise ValueError("没有新的训练样本")
         with self.lock:
-            existing = {
-                (item["text"], item["label"])
-                for item in domain["samples"]
+            domain = self._load_domain(request.domain)
+            if domain is None:
+                raise ValueError("该知识库还没有 SetFit 模型，请先执行 fit")
+            if not new_samples:
+                raise ValueError("没有新的训练样本")
+
+            historical_labels: dict[str, set[str]] = {}
+            for item in domain["samples"]:
+                historical_labels.setdefault(item["text"].strip(), set()).add(item["label"].strip())
+            # Older snapshots can contain conflicting labels. Their order is not review chronology.
+            labels_by_text = {
+                text: next(iter(labels)) for text, labels in historical_labels.items() if len(labels) == 1
             }
-            added = [
-                item
-                for item in new_samples
-                if (item["text"], item["label"]) not in existing
-            ]
-            if not added:
+            incoming_labels = {item["text"]: item["label"] for item in new_samples}
+            updated = sum(labels_by_text.get(text) != label for text, label in incoming_labels.items())
+            if not updated and len(labels_by_text) == len(domain["samples"]):
                 return {**domain["metadata"], "head_encoded": 0, "skipped": len(new_samples)}
-            samples = self._balanced_replay(domain["samples"] + added)
+
+            labels_by_text.update(incoming_labels)
+            classes = sorted(set(labels_by_text.values()))
+            if len(classes) < 2:
+                raise ValueError("增量训练至少需要两个不同级别的有效样本")
+            samples = self._balanced_replay([
+                {"text": text, "label": label} for text, label in labels_by_text.items()
+            ])
             texts = [item["text"] for item in samples]
             labels = [item["label"] for item in samples]
             embeddings = self._encode(domain["model"], texts)
@@ -330,12 +469,12 @@ class BGEAdapterService:
             domain["head"] = head
             metadata = {
                 **domain["metadata"],
-                "classes": sorted(set(labels)),
+                "classes": classes,
                 "samples_seen": len(samples),
                 "head_updates": int(domain["metadata"].get("head_updates", 0)) + 1,
                 "updated_at": _now(),
                 "head_encoded": len(samples),
-                "skipped": len(new_samples) - len(added),
+                "skipped": len(new_samples) - updated,
             }
             domain["metadata"] = metadata
             (domain["root"] / "metadata.json").write_text(
@@ -434,11 +573,28 @@ class BGEAdapterService:
 
 def create_app() -> FastAPI:
     service = BGEAdapterService()
+    revisions = (
+        EXPERIMENT_BUNDLE.with_name("bundle-hr-recruitment-v4"),
+        EXPERIMENT_BUNDLE.with_name("bundle-hr-fin-v2"),
+        EXPERIMENT_BUNDLE.with_name("bundle-crm-v2"),
+    )
+    experiment = EnterpriseHeadExperiment(next(
+        (bundle for bundle in revisions if (bundle / "manifest.json").is_file()),
+        EXPERIMENT_BUNDLE,
+    ))
     reasons = ReasonLearner(
         ROOT / "models" / "reason_models",
         ROOT / "models" / "reason_base" / "Qwen2.5-0.5B-Instruct",
     )
     app = FastAPI(title="Tag Loop BGE SetFit")
+    planner = LocalToolPlanner(Path(os.getenv("TAGLOOP_PLANNER_DIR") or reasons.base_model_dir))
+
+    @app.post("/experiments/investigation/plan")
+    def plan_investigation(request: PlanRequest):
+        try:
+            return planner.choose(request)
+        except (OSError, RuntimeError, ValueError, ImportError, TypeError) as exc:
+            raise HTTPException(503, "本地规划模型暂时不可用") from exc
 
     @app.exception_handler(ReasonLearningError)
     async def reason_error(_request, error: ReasonLearningError):
@@ -450,6 +606,20 @@ def create_app() -> FastAPI:
     @app.get("/health")
     def health():
         return service.status()
+
+    @app.get("/experiments/enterprise-heads")
+    def enterprise_heads_status():
+        return experiment.status()
+
+    @app.post("/experiments/enterprise-heads/predict")
+    def try_enterprise_heads(request: EnterpriseTrialRequest):
+        text = request.text.strip()
+        if not text:
+            raise HTTPException(400, "请填写资产描述")
+        try:
+            return {"result": experiment.predict(request.profile, text)}
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            raise HTTPException(503, "无法加载或运行企业分类实验模型") from exc
 
     @app.get('/models/export/status')
     def model_export_status(domain: str):

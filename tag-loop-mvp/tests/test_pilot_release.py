@@ -1,6 +1,8 @@
 """The pilot package preserves public sources and excludes operator data."""
 
 from pathlib import Path
+import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -110,3 +112,56 @@ class PilotReleaseTests(unittest.TestCase):
                 "src/entity_extractor.py", "ops/setup_uie.ps1",
                 "ops/requirements/requirements-uie.txt", "tools/download_uie_model.py",
             }))
+
+    def test_archive_includes_current_vue_imports_and_linked_crm_evidence(self):
+        builder = self.builder()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / 'pilot.zip'
+            builder.build_release(ROOT, package, VERSION)
+            with ZipFile(package) as archive:
+                names = set(archive.namelist())
+                missing = set()
+                for name in names:
+                    if name.startswith('frontend/src/') and name.endswith(('.vue', '.js')):
+                        source = archive.read(name).decode('utf-8-sig')
+                        for target in re.findall(r'''\bfrom\s+["'](\.[^"']+)["']''', source):
+                            dependency = (ROOT / name).parent / target
+                            if dependency.resolve().relative_to(ROOT).as_posix() not in names:
+                                missing.add(target)
+                readme = archive.read('README.md').decode('utf-8-sig')
+                missing.update(path for path in re.findall(r'\]\((docs/[^)]+)\)', readme) if path not in names)
+                self.assertFalse(missing, sorted(missing))
+
+    def test_legacy_static_pilot_still_verifies_but_is_not_current_source(self):
+        builder = self.builder()
+        # The 0.1.1 pilot shipped the static UI before the Vue and Excel migration.
+        legacy = builder.LEGACY_STATIC_FILES
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / 'old.zip'
+            payload = {name: name.encode('utf-8') for name in legacy}
+            manifest = {'format': 1, 'version': VERSION, 'files': {name: builder._info(data) for name, data in payload.items()}}
+            with ZipFile(package, 'w') as archive:
+                for name, data in payload.items():
+                    archive.writestr(name, data)
+                archive.writestr(builder.MANIFEST, json.dumps(manifest))
+            self.assertEqual(builder.verify_archive(package), manifest)
+            with self.assertRaisesRegex(ValueError, 'older release inventory'):
+                builder.verify_source(package, ROOT)
+
+    def test_format_two_pilot_verifies_without_new_fastapi_helper(self):
+        builder = self.builder()
+        self.assertNotIn('src/http_support.py', builder.LEGACY_V2_FILES)
+        self.assertIn('src/http_support.py', builder.FILES)
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / 'format-two.zip'
+            payload = {name: name.encode('utf-8') for name in builder.LEGACY_V2_FILES}
+            manifest = {'format': 2, 'version': VERSION, 'files': {
+                name: builder._info(data) for name, data in payload.items()
+            }}
+            with ZipFile(package, 'w') as archive:
+                for name, data in payload.items():
+                    archive.writestr(name, data)
+                archive.writestr(builder.MANIFEST, json.dumps(manifest))
+            self.assertEqual(builder.verify_archive(package), manifest)
+            with self.assertRaisesRegex(ValueError, 'older release inventory'):
+                builder.verify_source(package, ROOT)

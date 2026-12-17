@@ -67,7 +67,7 @@ async function main() {
     await page.goto(url.origin);
     await page.getByRole('button', { name: '新建知识库', exact: true }).waitFor();
     await assertStage(1);
-    assert.equal(await page.locator('.primary-nav .nav-item').count(), 2);
+    assert.deepEqual(await page.locator('.primary-nav .nav-item').allTextContents(), ['分类分级', '模型训练', '企业制度', '规则设置']);
     assert.equal(await page.getByRole('button', { name: '训练本库 BGE 模型', exact: true }).count(), 0);
     await page.getByRole('button', { name: '新建知识库', exact: true }).click();
     await page.getByLabel('新知识库名称', { exact: true }).fill(kb);
@@ -101,7 +101,7 @@ async function main() {
       }, '批次建议未生成完');
       let rows = (await records(imported.batch_id)).items;
       assert.equal(rows.filter(item => item.reviewed).length, inherited);
-      await page.locator('#reviewBatchFilter').waitFor();
+      await page.locator('#reviewBatchFilter').waitFor({ state: 'attached' });
       assert.equal(await page.locator('#reviewBatchFilter').inputValue(), imported.batch_id);
       await assertStage(2);
       assert.equal(await page.getByRole('link', { name: '导出最终结果', exact: true }).count(), 0);
@@ -116,7 +116,7 @@ async function main() {
       assert.ok(!page.url().includes('#home?batch='), '有批次时应恢复核对路由，而非停在home状态');
       await assertStage(2);
       report.checks.push(`第${period}期未完成时往返训练页，恢复待核对记录后继续批量/逐条保存`);
-      await page.locator('#reviewStatusFilter').selectOption('bulk');
+      await page.getByRole('button', { name: '常规项批量确认', exact: true }).click();
       const bulk = (await api('/api/records?' + new URLSearchParams({ batch_id: imported.batch_id, status: 'bulk', page_size: 100, knowledge_base: kb }))).items;
       if (bulk.length) {
         await page.getByLabel('勾选本页常规项').check();
@@ -124,7 +124,7 @@ async function main() {
         const saved = await responseTo('/bulk-review', () => page.getByRole('button', { name: '确认所选常规项', exact: true }).click());
         assert.equal(saved.accepted.length, bulk.length); assert.equal(saved.skipped.length, 0);
       }
-      await page.locator('#reviewStatusFilter').selectOption('individual');
+      await page.getByRole('button', { name: '逐条核对', exact: true }).click();
       const individual = (await api('/api/records?' + new URLSearchParams({ batch_id: imported.batch_id, status: 'individual', page_size: 100, knowledge_base: kb }))).items;
       if (period === 1 && individual.length > 1) {
         await selectRecord(individual[0].id); await page.locator('#reviewNote').fill('第一条独立草稿');
@@ -153,7 +153,7 @@ async function main() {
       for (const row of rows) assert.ok(exported.includes(row.external_id));
       assert.ok(exported.includes(reviewer));
       await shot(`period-${period}-saved-export.png`);
-      await page.locator('#reviewStatusFilter').selectOption('reviewed');
+      await page.getByRole('button', { name: '已确认', exact: true }).click();
       rows = (await records(imported.batch_id)).items;
       for (const row of rows.filter(item => item.governance.protection_status !== 'applied')) {
         await selectRecord(row.id);
@@ -172,41 +172,41 @@ async function main() {
       assert.deepEqual(report.training_requests, []);
       await shot(`period-${period}-training-separate.png`);
       await daily().click();
-      await page.locator('#reviewBatchFilter').waitFor();
+      await page.locator('#reviewBatchFilter').waitFor({ state: 'attached' });
       assert.equal(await page.locator('#reviewBatchFilter').inputValue(), imported.batch_id);
       assert.equal(await page.getByRole('link', { name: '导出最终结果', exact: true }).count(), 1);
       await page.locator('[data-record-id]').first().waitFor();
-      assert.equal(await page.locator('#reviewStatusFilter').inputValue(), 'reviewed');
+      assert.equal(await page.locator('.review-modes [aria-pressed=true]').innerText(), '已确认');
       assert.ok(await page.locator('[data-record-id]').count() > 0, '已完成批次返回后应显示已确认记录，不能停在空队列');
       report.checks.push(`第${period}期：上传→建议→核对→保存→最终导出；训练页只读，返回保留当前批次`);
 
-      await page.getByRole('button', { name: '上传另一份清单', exact: true }).click();
+      await page.getByRole('button', { name: '返回清单首页', exact: true }).click();
       await page.getByRole('button', { name: '上传 Excel / CSV', exact: true }).waitFor();
       await assertStage(1);
       const existing = page.locator('.recent-work li').filter({ hasText: period === 1 ? '第一期' : '第二期' });
-      await existing.getByRole('button', { name: '查看结果与下载', exact: true }).click();
-      await page.locator('#reviewBatchFilter').waitFor();
+      await existing.getByRole('button', { name: '查看结果', exact: true }).click();
+      await page.locator('#reviewBatchFilter').waitFor({ state: 'attached' });
       assert.equal(await page.locator('#reviewBatchFilter').inputValue(), imported.batch_id);
-      await page.getByRole('button', { name: '上传另一份清单', exact: true }).click();
+      await page.getByRole('button', { name: '返回清单首页', exact: true }).click();
     }
-    const batchesBefore = (await api('/api/batches')).batches.length;
+    const batchesBefore = (await api('/api/batches')).batches.filter(item => item.knowledge_base === kb).length;
     await page.locator('input[accept=".xlsx,.csv"]').setInputFiles(path.join(fixture, '07-企业原表导入示例.xlsx'));
     await page.waitForFunction(() => document.querySelector('#tableImportConfirm') && !document.querySelector('#tableImportConfirm').disabled);
     assert.equal(await page.locator('#tableImportHeaderRow').inputValue(), '3');
     assert.equal(await page.locator('#tableImportSheet').inputValue(), 'CRM资产清单');
     await page.locator('#tableImportCancel').click();
-    assert.equal((await api('/api/batches')).batches.length, batchesBefore);
+    assert.equal((await api('/api/batches')).batches.filter(item => item.knowledge_base === kb).length, batchesBefore);
     report.checks.push('Excel原表工作表/表头预览可用，取消后不创建批次；已保存批次可从首页继续');
     const lastBatch = report.periods.at(-1).batch_id;
     await page.goto(url.origin + '/?view=review&batch=' + lastBatch);
-    await page.locator('#reviewBatchFilter').waitFor();
+    await page.locator('#reviewBatchFilter').waitFor({ state: 'attached' });
     assert.equal(await page.locator('#reviewBatchFilter').inputValue(), lastBatch);
     await assertStage(3);
     await page.locator('[data-record-id]').first().waitFor();
     await page.goto(url.origin + '/?view=home&batch=' + lastBatch);
     await page.locator('#reviewDetail h2').waitFor();
     assert.equal(await page.locator('#reviewBatchFilter').inputValue(), lastBatch);
-    assert.equal(await page.locator('#reviewStatusFilter').inputValue(), 'reviewed');
+    assert.equal(await page.locator('.review-modes [aria-pressed=true]').innerText(), '已确认');
     await assertStage(3);
     report.checks.push('刷新、旧review批次链接和旧home?batch链接都能恢复记录并进入连续流程');
     await poll(() => api('/api/tasks'), data => data.tasks.every(task => task.status === 'completed'), '审核后台任务未全部完成');

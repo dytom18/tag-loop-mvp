@@ -23,7 +23,7 @@ DEFAULT_DB = ROOT / "data" / "bm25_service.sqlite3"
 class SearchRequest(BaseModel):
     query: str
     knowledge_base: str = "默认知识库"
-    encoder_id: str = "bge-base-zh-768"
+    encoder_id: str | None = "bge-base-zh-768"
     kinds: list[str] | None = None
     limit: int = 20
 
@@ -176,13 +176,14 @@ class BM25Index:
             JOIN bm25_documents d ON d.id = bm25_documents_fts.rowid
             WHERE bm25_documents_fts MATCH ?
               AND d.knowledge_base = ?
-              AND d.encoder_id = ?
         """
         params: list[object] = [
             match,
             request.knowledge_base,
-            request.encoder_id,
         ]
+        if request.encoder_id is not None:
+            sql += " AND d.encoder_id = ?"
+            params.append(request.encoder_id)
         if request.kinds:
             placeholders = ",".join("?" for _ in request.kinds)
             sql += f" AND d.kind IN ({placeholders})"

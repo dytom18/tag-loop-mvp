@@ -1,4 +1,4 @@
-"""Call the local reason model from the main Flask process."""
+"""Call the local reason model from the main FastAPI process."""
 
 from __future__ import annotations
 

@@ -5,6 +5,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+from tests.http_client import APIClient
 from src.app import TagStore, create_app
 from tests.test_app import FakeJevEngine, FakeNeuralLearner, FakeRAGService
 from tools.policy_pilot_smoke import wait_for_task
@@ -18,15 +19,15 @@ class BgeProductionTests(unittest.TestCase):
         self.store = TagStore(root / 'test.sqlite3', root / 'model.joblib')
         self.learner = FakeNeuralLearner()
         with patch.dict(os.environ, {'TAGLOOP_PILOT': '0', 'TAGLOOP_BGE_URL': ''}):
-            self.client = create_app(self.store, jev_engine=FakeJevEngine(),
-                                     neural_learner=self.learner, rag_service=FakeRAGService()).test_client()
+            self.client = APIClient(create_app(self.store, jev_engine=FakeJevEngine(),
+                                     neural_learner=self.learner, rag_service=FakeRAGService()))
 
     def test_review_only_indexes_case_and_never_trains_model(self):
         ids = self.store.ingest_records([{'text': '内部预算', 'source': 'test'}])['record_ids']
         with patch.object(self.learner, 'learn', wraps=self.learner.learn) as learn:
             response = self.client.post(f'/api/records/{ids[0]}/review', json={'label': 'L2 内部'})
             self.assertEqual(response.status_code, 200)
-            result = wait_for_task(self.client, response.json['result']['task'])
+            result = wait_for_task(self.client, response.json()['result']['task'])
         learn.assert_not_called()
         self.assertTrue(result['rag_indexed'])
         self.assertEqual(result['neural_learning']['reason'], 'explicit_training_only')
@@ -49,7 +50,7 @@ class BgeProductionTests(unittest.TestCase):
             self.assertEqual(result.status_code, 400)
         for path in ('/api/train', '/api/tasks/train-baseline', '/api/tasks/human-tuning', '/api/experiments/human-tuning'):
             self.assertEqual(self.client.post(path, json={}).status_code, 410)
-        engines = self.client.get('/api/state').json['engines']
+        engines = self.client.get('/api/state').json()['engines']
         self.assertNotIn('online', engines)
         self.assertNotIn('lightweight', engines)
 
@@ -58,7 +59,7 @@ class BgeProductionTests(unittest.TestCase):
         with patch.object(self.learner, 'learn', side_effect=ConnectionError('BGE offline')) as learning:
             response = self.client.post(f'/api/records/{ids[0]}/review', json={'label': 'L2 内部'})
             self.assertEqual(response.status_code, 200)
-            result = wait_for_task(self.client, response.json['result']['task'])
+            result = wait_for_task(self.client, response.json()['result']['task'])
         self.assertTrue(result['rag_indexed'])
         self.assertTrue(result['online_learning']['skipped'])
         learning.assert_not_called()
@@ -70,13 +71,13 @@ class BgeProductionTests(unittest.TestCase):
         with patch('src.app.TfidfVectorizer', side_effect=AssertionError('legacy features')):
             response = self.client.post('/api/suggest', json={'text': '内部预算', 'engine': 'fusion'})
         self.assertEqual(response.status_code, 200)
-        votes = response.json['result']['prediction']['fusion']['model_votes']
+        votes = response.json()['result']['prediction']['fusion']['model_votes']
         self.assertTrue(all(vote['engine_id'] not in {'online', 'lightweight'} for vote in votes))
 
     def test_model_ready_requires_a_trained_domain(self):
         with patch.object(self.learner, 'status', return_value={'available': True, 'running': True, 'domains': []}):
-            self.assertFalse(self.client.get('/api/state').json['model_ready'])
-            self.assertFalse(self.client.get('/health').json['model_ready'])
+            self.assertFalse(self.client.get('/api/state').json()['model_ready'])
+            self.assertFalse(self.client.get('/health').json()['model_ready'])
 
 
 if __name__ == '__main__':

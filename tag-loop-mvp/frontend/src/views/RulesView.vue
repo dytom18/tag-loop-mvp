@@ -12,12 +12,12 @@ function resetForm() {
 watch(() => ws.state.data?.active_prompt?.version, resetForm, { immediate: true });
 async function save() {
   busy.value = true;
-  try { await post('/api/prompts', { ...form.value, activate: true }); await ws.refresh(); ws.notify('判断规则已启用'); }
+  try { await post('/api/prompts', { ...form.value, activate: true }); await ws.refresh(true); ws.notify('判断规则已启用'); }
   catch (error) { ws.notify(error.message, true); }
   finally { busy.value = false; }
 }
 async function activate(id) {
-  try { await post(`/api/prompts/${id}/activate`); await ws.refresh(); }
+  try { await post(`/api/prompts/${id}/activate`); await ws.refresh(true); }
   catch (error) { ws.notify(error.message, true); }
 }
 </script>

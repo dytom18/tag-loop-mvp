@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from tests.http_client import APIClient
 from src.app import (
     TagStore,
     choose_prediction,
@@ -183,28 +184,28 @@ class MvpTests(unittest.TestCase):
         self.store = TagStore(root / "test.sqlite3", root / "model.joblib")
         self.neural_learner = FakeNeuralLearner()
         self.rag_service = FakeRAGService()
-        self.client = create_app(
+        self.client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner,
             rag_service=self.rag_service,
-        ).test_client()
+        ))
 
     def tearDown(self):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            tasks = self.client.get("/api/tasks").json["tasks"]
+            tasks = self.client.get("/api/tasks").json()["tasks"]
             if all(task["status"] in {"completed", "failed"} for task in tasks):
                 break
             time.sleep(0.01)
         self.temp_dir.cleanup()
 
     def wait_for_review_update(self, client, response, expected_status="completed"):
-        return self.wait_for_task(client, response.get_json()["result"]["task"], expected_status)
+        return self.wait_for_task(client, response.json()["result"]["task"], expected_status)
 
     def wait_for_task(self, client, task, expected_status="completed"):
         for _ in range(200):
-            task = client.get(f"/api/tasks/{task['id']}").get_json()["task"]
+            task = client.get(f"/api/tasks/{task['id']}").json()["task"]
             if task["status"] in {"completed", "failed"}:
                 break
             time.sleep(0.01)
@@ -228,17 +229,17 @@ class MvpTests(unittest.TestCase):
         self.neural_learner.learn = track_learning
         self.rag_service.index_case = fail_three_index_attempts
         self.client.post("/api/seed")
-        record = self.client.get("/api/records?status=pending").get_json()["items"][0]
+        record = self.client.get("/api/records?status=pending").json()["items"][0]
         path = f"/api/records/{record['id']}/review"
         payload = {"label": "L3 敏感", "note": "复核后确认涉及敏感信息"}
         response = self.client.post(path, json=payload)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["state"]["stats"]["reviewed"], 1)
+        self.assertEqual(response.json()["state"]["stats"]["reviewed"], 1)
         self.wait_for_review_update(self.client, response, expected_status="failed")
 
         retry = self.client.post(path, json=payload)
         self.assertTrue(self.wait_for_review_update(self.client, retry)["rag_indexed"])
-        duplicate = self.client.post(path, json=payload).get_json()
+        duplicate = self.client.post(path, json=payload).json()
         self.assertNotIn("task", duplicate["result"])
         self.assertEqual(duplicate["state"]["pending_corrections"], 1)
         self.assertEqual(len(learned), 0)
@@ -298,8 +299,8 @@ class MvpTests(unittest.TestCase):
         kb = "企业试点"
         rag.add_document(title="分级制度", content="员工字段包含薪资，应人工核对。",
                          knowledge_base=kb, version="v2", external_id="rule-1")
-        client = create_app(self.store, jev_engine=jev, rag_service=rag,
-                            neural_learner=self.neural_learner).test_client()
+        client = APIClient(create_app(self.store, jev_engine=jev, rag_service=rag,
+                            neural_learner=self.neural_learner))
 
         def upload(content):
             return client.post("/api/batches", data={
@@ -308,7 +309,7 @@ class MvpTests(unittest.TestCase):
 
         def wait(task):
             for _ in range(200):
-                task = client.get(f"/api/tasks/{task['id']}").get_json()["task"]
+                task = client.get(f"/api/tasks/{task['id']}").json()["task"]
                 if task["status"] in {"completed", "failed"}:
                     break
                 time.sleep(0.01)
@@ -319,16 +320,16 @@ class MvpTests(unittest.TestCase):
         body = "external_id,text,source\n001,员工信息,HR\n002,员工字段,HR\n"
         response = upload(body)
         self.assertEqual(response.status_code, 202)
-        payload = response.get_json()
+        payload = response.json()
         batch = payload["batch_id"]
         self.assertEqual(wait(payload["task"])["failed"], 1)
         self.assertIn("员工字段包含薪资", jev.instructions)
         jev.fail_second = False
-        self.assertEqual(wait(client.post(f"/api/batches/{batch}/retry").get_json()["task"])["suggested"], 1)
-        duplicate = upload(body).get_json()
+        self.assertEqual(wait(client.post(f"/api/batches/{batch}/retry").json()["task"])["suggested"], 1)
+        duplicate = upload(body).json()
         self.assertEqual(duplicate["batch_id"], batch)
         self.assertIsNone(duplicate["task"])
-        queue = client.get(f"/api/records?batch_id={batch}").get_json()
+        queue = client.get(f"/api/records?batch_id={batch}").json()
         self.assertEqual(queue["total"], 2)
         record = queue["items"][0]
         self.assertIsNone(record["final_label"])
@@ -340,7 +341,7 @@ class MvpTests(unittest.TestCase):
         self.assertEqual(review.status_code, 200)
         self.wait_for_review_update(client, review)
         exported = client.get(f"/api/batches/{batch}/export.csv")
-        rows = list(csv.DictReader(io.StringIO(exported.data.decode("utf-8-sig"))))
+        rows = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
         self.assertEqual({row["external_id"] for row in rows}, {"001", "002"})
         reviewed = next(row for row in rows if row["external_id"] == record["external_id"])
         self.assertEqual(reviewed["final_label"], label)
@@ -359,12 +360,12 @@ class MvpTests(unittest.TestCase):
         rag.add_document(title="明确规则", content=direct, knowledge_base=kb, version="v1")
         conditioned = "类别：客服电话；共享范围：对外；级别：L1 公开；保护要求：经官网审批和公示方可定为公开。"
         rag.add_document(title="有前提的规则", content=conditioned, knowledge_base=kb, version="v1")
-        client = create_app(self.store, jev_engine=FakeJevEngine(), rag_service=rag,
-                            neural_learner=self.neural_learner).test_client()
+        client = APIClient(create_app(self.store, jev_engine=FakeJevEngine(), rag_service=rag,
+                            neural_learner=self.neural_learner))
         url = "/api/governance/rule-drafts"
         generated = client.get(url, query_string={"knowledge_base": kb})
         self.assertEqual(generated.status_code, 200)
-        payload = generated.json
+        payload = generated.json()
         self.assertEqual(len(payload["drafts"]), 6)
         phone = next(d for d in payload["drafts"] if "批准并公示" in d["clause"])
         blocked = next(d for d in payload["drafts"] if "不明来源" in d["clause"])
@@ -380,22 +381,22 @@ class MvpTests(unittest.TestCase):
         self.assertTrue(extra["manual_only"])
         self.assertIn("方可", extra["condition"])
 
-        active = lambda: client.get("/api/governance/rules", query_string={"knowledge_base": kb}).json
+        active = lambda: client.get("/api/governance/rules", query_string={"knowledge_base": kb}).json()
         self.assertIsNone(active()["version"])
         selection = {"knowledge_base": kb, "version": "已核对-v1", "snapshot": payload["snapshot"]}
         self.store._update_labels(["L1 咨询"])
         self.assertEqual(client.post(url, json={**selection, "selected": [{"id": ready["id"]}]}).status_code, 409)
-        refreshed = client.get(url, query_string={"knowledge_base": kb}).json
+        refreshed = client.get(url, query_string={"knowledge_base": kb}).json()
         self.assertEqual(next(d for d in refreshed["drafts"] if d["id"] == phone["id"])["label"], "L1 公开")
         selection["snapshot"] = refreshed["snapshot"]
         for rejected in ({"id": blocked["id"]}, {"id": "unknown"}):
             result = client.post(url, json={**selection, "selected": [rejected]})
-            self.assertEqual(result.status_code, 400, result.json)
+            self.assertEqual(result.status_code, 400, result.json())
         activated = client.post(url, json={**selection, "selected": [
             {"id": phone["id"], "protection": "核对官网批准与公示记录", "manual_only": False},
             {"id": ready["id"]},
         ]})
-        self.assertEqual(activated.status_code, 201, activated.json)
+        self.assertEqual(activated.status_code, 201, activated.json())
         self.assertEqual(len(active()["rules"]), 2)
         self.assertTrue(active()["rules"][0]["manual_only"])
         self.assertEqual(client.post(url, json={**selection, "version": "过时草稿",
@@ -411,44 +412,44 @@ class MvpTests(unittest.TestCase):
             response = client.post("/api/batches", data={
                 "knowledge_base": kb, "file": (io.BytesIO(body.encode()), "inventory.csv"),
             })
-            self.assertEqual(response.status_code, 202, response.json)
-            if response.json["task"]:
-                self.wait_for_task(client, response.json["task"])
-            return response.json["batch_id"]
+            self.assertEqual(response.status_code, 202, response.json())
+            if response.json()["task"]:
+                self.wait_for_task(client, response.json()["task"])
+            return response.json()["batch_id"]
 
         first = upload("第一期")
-        bulk = client.get(f"/api/records?batch_id={first}&status=bulk").json["items"]
+        bulk = client.get(f"/api/records?batch_id={first}&status=bulk").json()["items"]
         self.assertEqual([item["external_id"] for item in bulk], ["CRM-2"])
         manual = {item["external_id"]: item for item in
-                  client.get(f"/api/records?batch_id={first}&status=individual").json["items"]}
+                  client.get(f"/api/records?batch_id={first}&status=individual").json()["items"]}
         self.assertEqual(set(manual), {"CRM-1", "CRM-3"})
         self.assertTrue(any("批准并公示" in reason for reason in manual["CRM-1"]["review_reasons"]))
         bulk_review = client.post(f"/api/batches/{first}/bulk-review", json={
             "items": [{"id": bulk[0]["id"], "token": bulk[0]["bulk_review_token"]}], "reviewer": "甲",
         })
-        self.wait_for_task(client, bulk_review.json["accepted"][0]["task"])
+        self.wait_for_task(client, bulk_review.json()["accepted"][0]["task"])
         for item in manual.values():
             review = client.post(f"/api/records/{item['id']}/review", json={
                 "label": "L1 公开", "category": "客服电话", "reviewer": "甲", "note": "已核对公示记录",
             })
-            self.assertEqual(review.status_code, 200, review.json)
+            self.assertEqual(review.status_code, 200, review.json())
             self.wait_for_review_update(client, review)
         self.assertEqual(client.post(f"/api/batches/{first}/publish", json={"publisher": "乙"}).status_code, 200)
-        detail = client.get(f"/api/records/{manual['CRM-1']['id']}").json["record"]
+        detail = client.get(f"/api/records/{manual['CRM-1']['id']}").json()["record"]
         self.assertEqual(detail["governance"]["protection_action"], "核对官网批准与公示记录")
         second = upload("第二期")
         self.assertEqual({r["external_id"] for r in client.get(
-            f"/api/records?batch_id={second}&status=pending").json["items"]}, {"CRM-1", "CRM-3"})
+            f"/api/records?batch_id={second}&status=pending").json()["items"]}, {"CRM-1", "CRM-3"})
 
     def test_asset_inventory_publish_protect_and_review_only_changes(self):
         kb = "CRM 资产盘点"
         rag = RAGKnowledgeService(self.store.db_path, rag_encoder)
         clause = "已发布的企业客服电话属于公开信息。"
         rag.add_document(title="分类制度", content=clause, knowledge_base=kb, version="v1")
-        client = create_app(
+        client = APIClient(create_app(
             self.store, jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner, rag_service=rag,
-        ).test_client()
+        ))
         rules = (
             "category,sharing,label,policy_title,policy_version,clause,protection\n"
             f"客服电话,对外,L1 公开,分类制度,v1,{clause},核对公开渠道\n"
@@ -469,15 +470,15 @@ class MvpTests(unittest.TestCase):
             response = client.post("/api/batches", data={
                 "knowledge_base": kb, "file": (io.BytesIO(inventory.encode()), "inventory.csv"),
             })
-            self.assertEqual(response.status_code, 202, response.get_json())
-            if response.json["task"]:
-                self.wait_for_task(client, response.json["task"])
-            return response.json["batch_id"]
+            self.assertEqual(response.status_code, 202, response.json())
+            if response.json()["task"]:
+                self.wait_for_task(client, response.json()["task"])
+            return response.json()["batch_id"]
 
         batch = upload("第一期")
         route = f"/api/batches/{batch}"
         self.assertEqual(client.post(f"{route}/publish", json={"publisher": "治理负责人"}).status_code, 409)
-        bulk = client.get(f"/api/records?batch_id={batch}&status=bulk").json["items"]
+        bulk = client.get(f"/api/records?batch_id={batch}&status=bulk").json()["items"]
         self.assertEqual([row["external_id"] for row in bulk], ["001"])
         self.assertEqual(bulk[0]["engine"], "企业制度规则")
         accepted = client.post(f"{route}/bulk-review", json={
@@ -485,8 +486,8 @@ class MvpTests(unittest.TestCase):
             "reviewer": "测试审核员",
         })
         self.assertEqual(accepted.status_code, 200)
-        self.wait_for_task(client, accepted.json["accepted"][0]["task"])
-        manual = client.get(f"/api/records?batch_id={batch}&status=individual").json["items"]
+        self.wait_for_task(client, accepted.json()["accepted"][0]["task"])
+        manual = client.get(f"/api/records?batch_id={batch}&status=individual").json()["items"]
         self.assertEqual([row["external_id"] for row in manual], ["002"])
         self.assertEqual(manual[0]["governance"]["scan_category"], "个人证件号")
         review = client.post(f"/api/records/{manual[0]['id']}/review", json={
@@ -503,7 +504,7 @@ class MvpTests(unittest.TestCase):
             "note": "旧页面试图覆盖",
         }).status_code, 409)
         exported = client.get(f"{route}/export.csv")
-        rows = list(csv.DictReader(io.StringIO(exported.data.decode("utf-8-sig"))))
+        rows = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
         self.assertEqual(rows[0]["external_id"], "001")
         self.assertEqual(rows[0]["protection_status"], "applied")
         self.assertEqual(rows[0]["published_by"], "治理负责人")
@@ -512,11 +513,11 @@ class MvpTests(unittest.TestCase):
 
         second = upload("第二期", changed_purpose="身份核验")
         self.assertNotEqual(second, batch)
-        pending = client.get(f"/api/records?batch_id={second}&status=pending").json["items"]
+        pending = client.get(f"/api/records?batch_id={second}&status=pending").json()["items"]
         self.assertEqual([row["external_id"] for row in pending], ["002"])
         similar = client.get(f"/api/records/{pending[0]['id']}/similar?limit=2&with_reason=1")
         self.assertEqual(similar.status_code, 200)
-        case, = similar.json["cases"]
+        case, = similar.json()["cases"]
         self.assertEqual(case["id"], manual[0]["id"])
         self.assertEqual(case["review_note"], "确认源系统确实保存证件号")
         self.assertEqual(case["reviewer"], "测试审核员")
@@ -529,7 +530,7 @@ class MvpTests(unittest.TestCase):
             {"field": "purpose", "previous": "客户回访", "current": "身份核验"},
             case["comparison"]["different"],
         )
-        inherited = client.get(f"/api/records?batch_id={second}&status=reviewed").json["items"][0]
+        inherited = client.get(f"/api/records?batch_id={second}&status=reviewed").json()["items"][0]
         self.assertEqual(inherited["governance"]["inherited_from_batch"], batch)
         self.assertEqual(inherited["final_label"], "L1 公开")
         self.assertEqual(inherited["governance"]["protection_status"], "applied")
@@ -540,7 +541,7 @@ class MvpTests(unittest.TestCase):
         }).status_code, 201)
         new_policy_batch = upload("第二期", changed_purpose="身份核验")
         self.assertNotEqual(second, new_policy_batch)
-        self.assertEqual(client.get(f"/api/records?batch_id={new_policy_batch}&status=pending").json["total"], 2)
+        self.assertEqual(client.get(f"/api/records?batch_id={new_policy_batch}&status=pending").json()["total"], 2)
 
     def test_inventory_requires_reason_only_for_grade_changes_and_logs_category_changes(self):
         RAGKnowledgeService(self.store.db_path, rag_encoder)
@@ -568,7 +569,7 @@ class MvpTests(unittest.TestCase):
 
         for external_id in ("CRM-003", "CRM-004", "CRM-006"):
             saved = confirm(external_id)
-            self.assertEqual(saved.status_code, 200, saved.json)
+            self.assertEqual(saved.status_code, 200, saved.json())
             self.wait_for_review_update(self.client, saved)
         rejected = confirm("CRM-005", "L4 核心", "  ")
         self.assertEqual(rejected.status_code, 400)
@@ -581,7 +582,7 @@ class MvpTests(unittest.TestCase):
 
         exported = self.client.get(f"/api/batches/{batch}/export.csv")
         by_id = {row["external_id"]: row for row in csv.DictReader(io.StringIO(
-            exported.data.decode("utf-8-sig"),
+            exported.content.decode("utf-8-sig"),
         ))}
         accepted = by_id["CRM-004"]
         self.assertEqual((accepted["final_label"], accepted["review_note"]), ("L3 敏感", ""))
@@ -622,11 +623,11 @@ class MvpTests(unittest.TestCase):
                                ("先前推理失败", failed["id"]))
 
         jev = RecordingJev()
-        client = create_app(
+        client = APIClient(create_app(
             TagStore(self.store.db_path, self.store.model_path), jev_engine=jev,
             rag_service=self.rag_service, neural_learner=self.neural_learner,
-        ).test_client()
-        tasks = client.get("/api/tasks").get_json()["tasks"]
+        ))
+        tasks = client.get("/api/tasks").json()["tasks"]
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["kind"], "policy-batch")
         self.assertEqual(self.wait_for_task(client, tasks[0]),
@@ -638,7 +639,7 @@ class MvpTests(unittest.TestCase):
         self.assertEqual(rows[2]["id"], unprocessed["id"])
         self.assertEqual(rows[2]["machine_label"], "L4 核心")
 
-        retry = client.post(f"/api/batches/{batch}/retry").get_json()
+        retry = client.post(f"/api/batches/{batch}/retry").json()
         self.assertEqual(self.wait_for_task(client, retry["task"])["suggested"], 1)
         self.assertEqual(jev.seen, ["unprocessed", "failed"])
 
@@ -653,10 +654,10 @@ class MvpTests(unittest.TestCase):
             title="旧口径", content="已公开的产品目录可以定为公开。",
             knowledge_base=kb, version="v1", external_id="other-policy",
         )
-        client = create_app(
+        client = APIClient(create_app(
             self.store, jev_engine=FakeJevEngine(), rag_service=rag,
             neural_learner=self.neural_learner,
-        ).test_client()
+        ))
         asset_ids = ("ok-1", "ok-2", "risk", "no-policy", "stale", "reviewed", "changed", "new-risk")
         batch = self.store.import_policy_batch(
             [{"external_id": asset, "text": asset, "source": "test"} for asset in asset_ids], kb,
@@ -694,7 +695,7 @@ class MvpTests(unittest.TestCase):
         analyze(other_id)
 
         def queue(batch_id, status):
-            return client.get(f"/api/records?batch_id={batch_id}&status={status}&page_size=2").get_json()
+            return client.get(f"/api/records?batch_id={batch_id}&status={status}&page_size=2").json()
 
         bulk = queue(batch, "bulk")
         self.assertEqual((bulk["total"], bulk["pages"]), (6, 3))
@@ -703,7 +704,7 @@ class MvpTests(unittest.TestCase):
         other_token = queue(other_batch, "bulk")["items"][0]["bulk_review_token"]
         initial = {}
         for page in range(1, 4):
-            payload = client.get(f"/api/records?batch_id={batch}&status=bulk&page={page}&page_size=2").get_json()
+            payload = client.get(f"/api/records?batch_id={batch}&status=bulk&page={page}&page_size=2").json()
             initial.update({item["external_id"]: item["bulk_review_token"] for item in payload["items"]})
         analyze(record_ids["stale"], confidence=0.91)
         analyze(record_ids["new-risk"], entities=[{"suggested_label": "L3 敏感"}])
@@ -720,16 +721,16 @@ class MvpTests(unittest.TestCase):
         self.assertEqual(client.post(path, json={"items": selection}).status_code, 400)
         response = client.post(path, json={"items": selection, "reviewer": "批量审核员"})
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()
+        result = response.json()
         self.assertEqual({row["id"] for row in result["accepted"]}, {record_ids["ok-1"], record_ids["ok-2"]})
         self.assertEqual({item["id"] for item in result["skipped"]},
                          {record_ids[name] for name in asset_ids[2:]} | {other_id})
         for row in result["accepted"]:
             self.assertTrue(self.wait_for_task(client, row["task"])["rag_indexed"])
-        retry = client.post(path, json={"items": selection, "reviewer": "批量审核员"}).get_json()
+        retry = client.post(path, json={"items": selection, "reviewer": "批量审核员"}).json()
         self.assertEqual(retry["accepted"], [])
 
-        csv_bytes = client.get(f"/api/batches/{batch}/export.csv").data
+        csv_bytes = client.get(f"/api/batches/{batch}/export.csv").content
         rows = {row["external_id"]: row for row in csv.DictReader(io.StringIO(csv_bytes.decode("utf-8-sig")))}
         bulk_ids = set()
         for asset in ("ok-1", "ok-2"):
@@ -766,7 +767,7 @@ class MvpTests(unittest.TestCase):
     def test_seed_review_train_and_export(self):
         response = self.client.post("/api/seed")
         self.assertEqual(response.status_code, 200)
-        state = response.get_json()["state"]
+        state = response.json()["state"]
         self.assertFalse(state["model_ready"])
         self.assertEqual(state["stats"]["review_total"], 40)
         self.assertEqual(state["labels"], ["L1 公开", "L2 内部", "L3 敏感", "L4 核心"])
@@ -779,7 +780,7 @@ class MvpTests(unittest.TestCase):
 
         records = self.client.get(
             "/api/records?status=pending&page_size=100"
-        ).get_json()["items"]
+        ).json()["items"]
         record = next(item for item in records if not item["reviewed"])
         label = state["labels"][0]
         response = self.client.post(
@@ -788,7 +789,7 @@ class MvpTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.wait_for_review_update(self.client, response)
-        reviewed_state = response.get_json()["state"]
+        reviewed_state = response.json()["state"]
         self.assertEqual(reviewed_state["stats"]["reviewed"], 1)
         self.assertEqual(reviewed_state["pending_corrections"], 1)
 
@@ -812,16 +813,16 @@ class MvpTests(unittest.TestCase):
         self.assertEqual(response.status_code, 410)
         response = self.client.post("/api/tasks/train-adapter", json={"knowledge_base": "默认知识库"})
         self.assertEqual(response.status_code, 202)
-        trained = self.wait_for_task(self.client, response.json["task"])
+        trained = self.wait_for_task(self.client, response.json()["task"])
         self.assertGreater(trained["samples"], 0)
 
         exported = self.client.get("/api/export.csv?scope=review")
         self.assertEqual(exported.status_code, 200)
-        self.assertIn("final_label", exported.data.decode("utf-8-sig"))
+        self.assertIn("final_label", exported.content.decode("utf-8-sig"))
 
     def test_empty_workspace_has_no_fake_metrics(self):
         response = self.client.get("/api/state")
-        state = response.get_json()
+        state = response.json()
         self.assertFalse(state["model_ready"])
         self.assertIsNone(state["model"])
         self.assertEqual(state["stats"]["review_total"], 0)
@@ -829,15 +830,15 @@ class MvpTests(unittest.TestCase):
 
     def test_records_are_paginated_separately_from_state(self):
         self.client.post("/api/seed")
-        state = self.client.get("/api/state").get_json()
+        state = self.client.get("/api/state").json()
         self.assertEqual(state["records"], [])
 
         first = self.client.get(
             "/api/records?status=pending&page=1&page_size=7"
-        ).get_json()
+        ).json()
         second = self.client.get(
             "/api/records?status=pending&page=2&page_size=7"
-        ).get_json()
+        ).json()
         self.assertEqual(first["page_size"], 7)
         self.assertEqual(len(first["items"]), 7)
         self.assertEqual(first["page"], 1)
@@ -854,13 +855,13 @@ class MvpTests(unittest.TestCase):
             json={"knowledge_base": "默认知识库"},
         )
         self.assertEqual(response.status_code, 202)
-        task = response.get_json()["task"]
+        task = response.json()["task"]
         self.assertIn(task["status"], {"queued", "running", "completed"})
 
         for _ in range(100):
             task = self.client.get(
                 f"/api/tasks/{task['id']}"
-            ).get_json()["task"]
+            ).json()["task"]
             if task["status"] in {"completed", "failed"}:
                 break
             time.sleep(0.01)
@@ -914,7 +915,7 @@ class MvpTests(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.get_json()["state"]["model_ready"])
+        self.assertFalse(response.json()["state"]["model_ready"])
 
         records_csv = "id,text,source\nA-1,customer.address VARCHAR(300) 收货地址,crm.customer\n".encode("utf-8")
         response = self.client.post(
@@ -923,12 +924,12 @@ class MvpTests(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 200)
-        state = response.get_json()["state"]
+        state = response.json()["state"]
         self.assertEqual(state["stats"]["review_total"], 1)
-        self.wait_for_task(self.client, response.json["task"])
+        self.wait_for_task(self.client, response.json()["task"])
         records = self.client.get(
             "/api/records?status=all&page_size=100"
-        ).get_json()["items"]
+        ).json()["items"]
         self.assertIn(records[0]["machine_label"], state["labels"])
 
     def test_single_csv_can_mix_labeled_and_unlabeled_rows(self):
@@ -946,7 +947,7 @@ class MvpTests(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 200)
-        payload = response.get_json()
+        payload = response.json()
         self.assertEqual(payload["result"]["training_rows"], 4)
         self.assertEqual(payload["result"]["record_rows"], 1)
         self.assertFalse(payload["state"]["model_ready"])
@@ -955,17 +956,17 @@ class MvpTests(unittest.TestCase):
     def test_similar_cases_uses_reviewed_human_labels(self):
         root = Path(self.temp_dir.name)
         rag = RAGKnowledgeService(root / "similar-rag.sqlite3", rag_encoder)
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner,
             rag_service=rag,
-        ).test_client()
+        ))
         response = client.post("/api/seed")
         self.assertEqual(response.status_code, 200)
         records = client.get(
             "/api/records?status=pending&page_size=100"
-        ).get_json()["items"]
+        ).json()["items"]
         first, second = [
             item for item in records if not item["reviewed"]
         ][:2]
@@ -976,7 +977,7 @@ class MvpTests(unittest.TestCase):
         self.wait_for_review_update(client, reviewed)
         response = client.get(f"/api/records/{second['id']}/similar")
         self.assertEqual(response.status_code, 200)
-        payload = response.get_json()
+        payload = response.json()
         self.assertEqual(payload["record_id"], second["id"])
         self.assertGreaterEqual(len(payload["cases"]), 1)
         self.assertEqual(payload["cases"][0]["label"], "L3 敏感")
@@ -984,7 +985,7 @@ class MvpTests(unittest.TestCase):
 
         foreign = client.post("/api/documents/analyze", json={
             "title": "其他企业案例", "text": first["text"], "knowledge_base": "其他企业",
-        }).json["result"]["record"]["record_id"]
+        }).json()["result"]["record"]["record_id"]
         self.wait_for_review_update(client, client.post(f"/api/records/{foreign}/review", json={
             "label": "L4 核心", "note": "其他企业审核依据",
         }))
@@ -995,7 +996,7 @@ class MvpTests(unittest.TestCase):
         with patch.object(rag, "search", return_value=matches):
             response = client.get(f"/api/records/{second['id']}/similar?limit=2&with_reason=1")
         self.assertEqual(response.status_code, 200)
-        case, = response.json["cases"]
+        case, = response.json()["cases"]
         self.assertEqual(case["id"], first["id"])
         self.assertEqual(case["review_note"], "本库审核依据")
         self.assertEqual(case["comparison"]["same"], [])
@@ -1003,18 +1004,18 @@ class MvpTests(unittest.TestCase):
         self.assertTrue(case["comparison"]["missing"])
 
     def test_long_text_demo_and_jev_analysis(self):
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner,
             rag_service=self.rag_service,
-        ).test_client()
+        ))
         response = client.post(
             "/api/demo/long-text",
             json={"confirmation": "RESET"},
         )
         self.assertEqual(response.status_code, 200)
-        demo = response.get_json()
+        demo = response.json()
         self.assertEqual(demo["result"]["training_rows"], 16)
         self.assertEqual(demo["result"]["review_rows"], 8)
 
@@ -1030,13 +1031,13 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        payload = response.get_json()
+        payload = response.json()
         prediction = payload["result"]["prediction"]
         self.assertEqual(prediction["label"], "L4 核心")
         self.assertTrue(prediction["long_text"])
         records = client.get(
             "/api/records?status=all&page_size=100"
-        ).get_json()
+        ).json()
         self.assertGreaterEqual(records["total"], 9)
 
         record_id = payload["result"]["record"]["record_id"]
@@ -1045,7 +1046,7 @@ class MvpTests(unittest.TestCase):
             json={"label": "L4 核心"},
         )
         self.assertEqual(reviewed.status_code, 200)
-        self.assertEqual(reviewed.get_json()["result"]["action"], "accepted")
+        self.assertEqual(reviewed.json()["result"]["action"], "accepted")
         self.wait_for_review_update(client, reviewed)
 
     def test_long_text_split_and_evidence_are_bounded(self):
@@ -1086,7 +1087,7 @@ class MvpTests(unittest.TestCase):
     def test_prompt_versions_can_be_saved_and_activated(self):
         response = self.client.get("/api/prompts")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["active"]["version"], "prompt-v1")
+        self.assertEqual(response.json()["active"]["version"], "prompt-v1")
 
         response = self.client.post(
             "/api/prompts",
@@ -1104,7 +1105,7 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        payload = response.get_json()
+        payload = response.json()
         self.assertEqual(payload["active"]["version"], "prompt-v2")
         self.assertTrue(payload["active"]["is_active"])
         self.assertEqual(len(payload["versions"]), 2)
@@ -1116,15 +1117,15 @@ class MvpTests(unittest.TestCase):
         )
         response = self.client.post(f"/api/prompts/{old_id}/activate")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["active"]["version"], "prompt-v1")
+        self.assertEqual(response.json()["active"]["version"], "prompt-v1")
 
     def test_rule_hints_and_review_without_bge_training(self):
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner,
             rag_service=self.rag_service,
-        ).test_client()
+        ))
         response = client.post(
             "/api/demo/long-text",
             json={"confirmation": "RESET"},
@@ -1140,7 +1141,7 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()["result"]
+        result = response.json()["result"]
         self.assertEqual(
             result["prediction"]["entities"][0]["label"],
             "身份证号",
@@ -1166,15 +1167,15 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 400)
-        self.assertIn("旧分类入口已停用", response.json["error"])
+        self.assertIn("旧分类入口已停用", response.json()["error"])
 
     def test_fusion_engine_records_priority_and_review_note(self):
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner,
             rag_service=self.rag_service,
-        ).test_client()
+        ))
         response = client.post("/api/seed")
         self.assertEqual(response.status_code, 200)
 
@@ -1187,7 +1188,7 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()["result"]
+        result = response.json()["result"]
         prediction = result["prediction"]
         self.assertEqual(prediction["engine_id"], "fusion")
         self.assertEqual(prediction["label"], "L4 核心")
@@ -1213,18 +1214,18 @@ class MvpTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.wait_for_review_update(client, response)
-        record = client.get(f"/api/records/{record_id}").get_json()["record"]
+        record = client.get(f"/api/records/{record_id}").json()["record"]
         self.assertEqual(record["review_note"], "身份证和完整病历均属于核心数据。")
         self.assertTrue(record["reviewed"])
 
     def test_suggest_api_does_not_persist_a_record(self):
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner,
             rag_service=self.rag_service,
-        ).test_client()
-        before = client.get("/api/state").get_json()
+        ))
+        before = client.get("/api/state").json()
         response = client.post(
             "/api/suggest",
             json={
@@ -1234,10 +1235,10 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()["result"]
+        result = response.json()["result"]
         self.assertIsNone(result["record"]["record_id"])
         self.assertEqual(result["prediction"]["label"], "L4 核心")
-        after = client.get("/api/state").get_json()
+        after = client.get("/api/state").json()
         self.assertEqual(
             after["stats"]["total_records"],
             before["stats"]["total_records"],
@@ -1245,12 +1246,12 @@ class MvpTests(unittest.TestCase):
 
     def test_neural_adapter_uses_selected_knowledge_base(self):
         neural = ReadyNeuralLearner()
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=neural,
             rag_service=self.rag_service,
-        ).test_client()
+        ))
         response = client.post(
             "/api/documents/analyze",
             json={
@@ -1261,7 +1262,7 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()["result"]
+        result = response.json()["result"]
         self.assertEqual(result["prediction"]["engine_id"], "neural")
         self.assertEqual(result["record"]["knowledge_base"], "人事知识库")
 
@@ -1275,12 +1276,12 @@ class MvpTests(unittest.TestCase):
 
     def test_record_can_be_reanalyzed_with_latest_fusion(self):
         neural = ReadyNeuralLearner()
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=neural,
             rag_service=self.rag_service,
-        ).test_client()
+        ))
         response = client.post(
             "/api/documents/analyze",
             json={
@@ -1290,26 +1291,26 @@ class MvpTests(unittest.TestCase):
                 "knowledge_base": "人事知识库",
             },
         )
-        record_id = response.get_json()["result"]["record"]["record_id"]
+        record_id = response.json()["result"]["record"]["record_id"]
         response = client.post(
             f"/api/records/{record_id}/reanalyze",
             json={"engine": "fusion"},
         )
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()["result"]
+        result = response.json()["result"]
         self.assertEqual(result["prediction"]["engine_id"], "fusion")
-        record = client.get(f"/api/records/{record_id}").get_json()["record"]
+        record = client.get(f"/api/records/{record_id}").json()["record"]
         self.assertEqual(record["engine"], "多模型融合决策")
 
     def test_rag_documents_are_retrieved_into_analysis(self):
         root = Path(self.temp_dir.name)
         rag = RAGKnowledgeService(root / "rag.sqlite3", rag_encoder)
-        client = create_app(
+        client = APIClient(create_app(
             self.store,
             jev_engine=FakeJevEngine(),
             neural_learner=self.neural_learner,
             rag_service=rag,
-        ).test_client()
+        ))
         response = client.post(
             "/api/knowledge/documents",
             json={
@@ -1320,7 +1321,7 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["result"]["chunks"], 1)
+        self.assertEqual(response.json()["result"]["chunks"], 1)
 
         response = client.post(
             "/api/documents/analyze",
@@ -1332,7 +1333,7 @@ class MvpTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        prediction = response.get_json()["result"]["prediction"]
+        prediction = response.json()["result"]["prediction"]
         self.assertEqual(prediction["rag"]["policy_count"], 1)
         self.assertEqual(prediction["rag"]["knowledge_base"], "人事知识库")
 

@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import TrainingView from '../src/views/TrainingView.vue';
 import KnowledgeView from '../src/views/KnowledgeView.vue';
 import { workspaceKey } from '../src/stores/workspace.js';
-import { request } from '../src/api/client.js';
+import { post, request } from '../src/api/client.js';
 
 vi.mock('../src/api/client.js', () => ({ request: vi.fn(), post: vi.fn() }));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
@@ -20,6 +20,44 @@ function workspace(pilot = false) {
     selectKb: vi.fn(async kb => { state.kb = kb; }) };
   return ws;
 }
+it('切库时制度草稿各自保留，迟到的 TXT 只填回原库', async () => {
+  const ws = workspace();
+  const wrapper = mount(KnowledgeView, { global: { provide: { [workspaceKey]: ws } } });
+  const title = wrapper.get('#documentFormTitle');
+  const body = wrapper.get('#documentFormContent');
+  await title.setValue('客户制度');
+  const read = deferred();
+  const input = wrapper.get('input[accept=".txt"]');
+  Object.defineProperty(input.element, 'files', { value: [{text: () => read.promise}] });
+  await input.trigger('change');
+  await ws.selectKb('B');
+  await flushPromises();
+  expect(title.element.value).toBe('');
+  await body.setValue('人事制度');
+  read.resolve('只适用于 CRM');
+  await flushPromises();
+  expect(body.element.value).toBe('人事制度');
+  await ws.selectKb('CRM');
+  await flushPromises();
+  expect(title.element.value).toBe('客户制度');
+  expect(body.element.value).toBe('只适用于 CRM');
+  wrapper.unmount();
+});
+it('保存过程中继续填写的制度正文不会被清空', async () => {
+  const ws = workspace();
+  const wrapper = mount(KnowledgeView, { global: { provide: { [workspaceKey]: ws } } });
+  const save = deferred();
+  post.mockReturnValueOnce(save.promise);
+  const body = wrapper.get('#documentFormContent');
+  await wrapper.get('#documentFormTitle').setValue('制度');
+  await body.setValue('初版');
+  await wrapper.get('form').trigger('submit');
+  await body.setValue('补充版');
+  save.resolve({});
+  await flushPromises();
+  expect(body.element.value).toBe('补充版');
+  wrapper.unmount();
+});
 function statuses(path) {
   if (path.startsWith('/api/models/export/status')) return exportStatus(new URLSearchParams(path.split('?')[1]).get('knowledge_base'));
   if (path.startsWith('/api/reason-model/status')) return { training_samples: 4, model: { available: true, ready: false, min_samples: 3 } };
@@ -43,6 +81,35 @@ it('打开训练页只读状态，不会自动训练；已有模型可独立导�
   expect(wrapper.find('#exportReasonModel').exists()).toBe(false);
   expect(wrapper.text()).toContain('还没有训练好的理由模型');
   wrapper.unmount();
+});
+
+it('发现 BGE 服务掉线后可以重连，整个过程不提交训练任务', async () => {
+  const ws = workspace();
+  const pending = deferred();
+  request.mockImplementation(async (path, options) => {
+    if (path === '/_local/bge-start') return options?.method === 'POST' ? pending.promise : { available: true, state: 'stopped' };
+    if (path === '/api/engine/connect-bge') return { running: true };
+    return statuses(path);
+  });
+  ws.refresh.mockImplementation(async () => { ws.state.data.engines.bge.running = true; });
+  const wrapper = mount(TrainingView, { global: { provide: { [workspaceKey]: ws } } });
+  try {
+    await flushPromises();
+    const button = wrapper.get('#startBgeService');
+    expect(wrapper.get('#trainClassificationModel').element.disabled).toBe(true);
+    await button.trigger('click');
+    await button.trigger('click');
+    expect(button.element.disabled).toBe(true);
+    expect(request.mock.calls.filter(([path, options]) => path === '/_local/bge-start' && options?.method === 'POST')).toHaveLength(1);
+    pending.resolve({ state: 'ready' });
+    await flushPromises();
+    expect(request).toHaveBeenCalledWith('/api/engine/connect-bge', expect.objectContaining({ method: 'POST' }));
+    expect(wrapper.find('#startBgeService').exists()).toBe(false);
+    expect(wrapper.get('#trainClassificationModel').element.disabled).toBe(false);
+    expect(ws.task).not.toHaveBeenCalled();
+  } finally {
+    wrapper.unmount();
+  }
 });
 
 it('明确点击才训练对应知识库，重复点击不会重复提交', async () => {
@@ -101,6 +168,16 @@ it('试点模式不提供训练或样本导入操作', async () => {
   expect(wrapper.find('#trainClassificationModel').exists()).toBe(false);
   expect(wrapper.find('#trainReasonModel').exists()).toBe(false);
   expect(wrapper.find('#trainingSampleFile').exists()).toBe(false);
+  expect(wrapper.find('a[href="#experiments"]').exists()).toBe(false);
+  wrapper.unmount();
+});
+
+it('开发模式可从训练页进入独立的企业分类实验', async () => {
+  const { ws, wrapper } = await setup();
+  ws.navigate = vi.fn();
+  await wrapper.get('a[href="#experiments"]').trigger('click');
+  expect(ws.navigate).toHaveBeenCalledWith('experiments');
+  expect(ws.task).not.toHaveBeenCalled();
   wrapper.unmount();
 });
 

@@ -11,6 +11,14 @@ from pathlib import Path
 import numpy as np
 
 
+ENTERPRISE_HEAD_PROFILES = {
+    "general": "通用",
+    "crm": "客户 CRM",
+    "hr": "人事",
+    "fin": "财务",
+}
+
+
 class HTTPBGEAdapter:
     def __init__(self, base_url: str, timeout: float = 120.0):
         self.base_url = base_url.rstrip("/")
@@ -45,6 +53,15 @@ class HTTPBGEAdapter:
 
     def export_status(self, domain: str) -> dict:
         return self._request('/models/export/status?' + urlencode({'domain': domain}))
+
+    def plan_investigation(self, tools: list[str], context: dict) -> dict:
+        return self._request("/experiments/investigation/plan", {"tools": tools, "context": context})
+
+    def enterprise_heads_status(self) -> dict:
+        return self._request("/experiments/enterprise-heads")
+
+    def try_enterprise_heads(self, profile: str, text: str) -> dict:
+        return self._request("/experiments/enterprise-heads/predict", {"profile": profile, "text": text})["result"]
 
     def download_export(self, domain: str, destination: Path, *, version: str, rule_version: str, kind: str = 'classification') -> None:
         query = urlencode({'domain': domain, 'model_version': version, 'rule_version': rule_version, 'kind': kind})

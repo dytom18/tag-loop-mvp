@@ -327,7 +327,8 @@ def publish(connection, batch_id, publisher, now):
     if batch["published_at"]:
         return dict(batch)
     rows = connection.execute(
-        "SELECT * FROM records WHERE batch_id = ? ORDER BY id", (batch_id,),
+        """SELECT id, knowledge_base, reviewed, human_label, machine_label, asset_context_json, fusion_json
+           FROM records WHERE batch_id = ? ORDER BY id""", (batch_id,),
     ).fetchall()
     if not rows or any(not row["reviewed"] or not row["human_label"] for row in rows):
         raise GovernanceConflict("请先确认全部资产的最终级别")

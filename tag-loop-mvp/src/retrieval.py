@@ -19,6 +19,21 @@ import jieba
 import numpy as np
 
 
+_EFFECTIVE_POLICY = """
+    status = 'active'
+    AND (effective_date IS NULL OR effective_date = '' OR effective_date <= date('now', 'localtime'))
+"""
+_CURRENT_POLICY_INDEX_ROW = f"""
+    AND (v.kind != 'policy' OR EXISTS (
+        SELECT 1 FROM knowledge_documents AS d
+        WHERE d.id = CAST(v.reference_id AS INTEGER) AND d.knowledge_base = v.knowledge_base
+          AND {_EFFECTIVE_POLICY}
+          AND d.version = json_extract(v.metadata_json, '$.version')
+          AND instr(replace(replace(d.content, char(13) || char(10), char(10)), char(13), char(10)), v.text) > 0
+    ))
+"""
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -301,11 +316,13 @@ class SQLiteVectorBackend:
         encoder_id: str,
         kinds: list[str] | None = None,
         limit: int = 20,
+        *,
+        current_policies: bool = False,
     ) -> list[dict]:
         query = np.asarray(vector, dtype="float32")
         dimension = len(query)
         sql = """
-            SELECT * FROM vector_items
+            SELECT v.* FROM vector_items AS v
             WHERE knowledge_base = ?
               AND encoder_id = ?
               AND dimension = ?
@@ -315,6 +332,8 @@ class SQLiteVectorBackend:
             placeholders = ",".join("?" for _ in kinds)
             sql += f" AND kind IN ({placeholders})"
             params.extend(kinds)
+        if current_policies:
+            sql += _CURRENT_POLICY_INDEX_ROW
         with self.lock, self.database() as connection:
             rows = connection.execute(sql, params).fetchall()
         query_norm = float(np.linalg.norm(query))
@@ -346,9 +365,11 @@ class SQLiteVectorBackend:
         self,
         query: str,
         knowledge_base: str,
-        encoder_id: str,
+        encoder_id: str | None,
         kinds: list[str] | None = None,
         limit: int = 20,
+        *,
+        current_policies: bool = False,
     ) -> list[dict]:
         match = fts_match_query(query)
         if not match:
@@ -359,13 +380,17 @@ class SQLiteVectorBackend:
             JOIN vector_items v ON v.id = vector_items_fts.rowid
             WHERE vector_items_fts MATCH ?
               AND v.knowledge_base = ?
-              AND v.encoder_id = ?
         """
-        params: list[object] = [match, knowledge_base, encoder_id]
+        params: list[object] = [match, knowledge_base]
+        if encoder_id is not None:
+            sql += " AND v.encoder_id = ?"
+            params.append(encoder_id)
         if kinds:
             placeholders = ",".join("?" for _ in kinds)
             sql += f" AND v.kind IN ({placeholders})"
             params.extend(kinds)
+        if current_policies:
+            sql += _CURRENT_POLICY_INDEX_ROW
         sql += " ORDER BY bm25_score ASC LIMIT ?"
         params.append(max(1, limit))
         with self.lock, self.database() as connection:
@@ -512,7 +537,7 @@ class HTTPBM25Backend(_HTTPRetrievalBackend):
         self,
         query: str,
         knowledge_base: str,
-        encoder_id: str,
+        encoder_id: str | None,
         kinds: list[str] | None = None,
         limit: int = 20,
     ) -> list[dict]:
@@ -818,6 +843,49 @@ class RAGKnowledgeService:
         if self.bm25_backend is not self.backend:
             self.bm25_backend.upsert(vector_items)
 
+    def _remote_results_current(self, hits: list[dict], knowledge_base: str, kinds: list[str] | None) -> bool:
+        if any(item["knowledge_base"] != knowledge_base or (kinds and item["kind"] not in kinds) for item in hits):
+            return False
+        policy_hits = [item for item in hits if item["kind"] == "policy"]
+        if not policy_hits:
+            return True
+        document_ids = {int(item["reference_id"]) for item in policy_hits}
+        with self.database() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT id, version, content FROM knowledge_documents
+                WHERE knowledge_base = ? AND {_EFFECTIVE_POLICY}
+                  AND id IN (SELECT value FROM json_each(?))
+                """,
+                (knowledge_base, json.dumps(list(document_ids))),
+            ).fetchall()
+        documents = {
+            row["id"]: (row["version"], row["content"].replace("\r\n", "\n").replace("\r", "\n"),
+                        hashlib.sha256(row["content"].encode("utf-8")).hexdigest())
+            for row in rows
+        }
+        for item in policy_hits:
+            current = documents.get(int(item["reference_id"]))
+            if not current:
+                return False
+            version, content, digest = current
+            metadata = item["metadata"]
+            if (metadata.get("version") != version or metadata.get("content_sha256", digest) != digest
+                    or not item["text"] or item["text"] not in content):
+                return False
+        return True
+
+    def _search_index(self, index, method, query, *, knowledge_base, encoder_id, kinds, limit):
+        options = dict(knowledge_base=knowledge_base, encoder_id=encoder_id, kinds=kinds, limit=limit)
+        if index is not self.backend:
+            try:
+                hits = getattr(index, method)(query, **options)
+                if hits and self._remote_results_current(hits, knowledge_base, kinds):
+                    return hits
+            except Exception:
+                pass  # The local index remains available while a remote mirror is offline.
+        return getattr(self.backend, method)(query, **options, current_policies=True)
+
     def search(
         self,
         query: str,
@@ -828,6 +896,7 @@ class RAGKnowledgeService:
         if not query.strip():
             return []
         knowledge_base = knowledge_base.strip() or "默认知识库"
+        search_limit = max(limit * 4, 20)
         dense = []
         if self.encoder is not None:
             try:
@@ -836,38 +905,14 @@ class RAGKnowledgeService:
                 # Existing policy/case text remains searchable while BGE is offline.
                 vector = None
             if vector is not None:
-                try:
-                    dense = self.dense_backend.search(
-                        vector,
-                        knowledge_base=knowledge_base,
-                        encoder_id=self.encoder_id,
-                        kinds=kinds,
-                        limit=max(limit * 4, 20),
-                    )
-                except Exception:
-                    dense = self.backend.search(
-                        vector,
-                        knowledge_base=knowledge_base,
-                        encoder_id=self.encoder_id,
-                        kinds=kinds,
-                        limit=max(limit * 4, 20),
-                    )
-        try:
-            lexical = self.bm25_backend.search_bm25(
-                query,
-                knowledge_base=knowledge_base,
-                encoder_id=self.encoder_id,
-                kinds=kinds,
-                limit=max(limit * 4, 20),
-            )
-        except Exception:
-            lexical = self.backend.search_bm25(
-                query,
-                knowledge_base=knowledge_base,
-                encoder_id=self.encoder_id,
-                kinds=kinds,
-                limit=max(limit * 4, 20),
-            )
+                dense = self._search_index(
+                    self.dense_backend, "search", vector, knowledge_base=knowledge_base,
+                    encoder_id=self.encoder_id, kinds=kinds, limit=search_limit,
+                )
+        lexical = self._search_index(
+            self.bm25_backend, "search_bm25", query, knowledge_base=knowledge_base,
+            encoder_id=None, kinds=kinds, limit=search_limit,
+        )
 
         merged: dict[tuple, dict] = {}
         for rank, item in enumerate(dense, 1):

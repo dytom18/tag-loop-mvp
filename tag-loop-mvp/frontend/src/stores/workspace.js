@@ -4,12 +4,11 @@ import { request, post, waitForTask } from '../api/client.js';
 export function createWorkspace() {
   const state = reactive({
     data: null, view: 'home', kb: localStorage.getItem('tagloop.currentKb') || '默认知识库',
-    batchId: '', batches: [], messages: [], loading: false, documents: {}, rules: {},
+    batchId: '', focusId: null, batches: [], messages: [], loading: false,
+    documents: Object.create(null), rules: Object.create(null),
   });
-  let stateRequest;
   let batchOpenVersion = 0;
-  let batchRequest;
-  const documentRequests = new Map();
+  const requests = new Map();
   const knowledgeBases = computed(() => [...new Set([
     state.kb, '默认知识库', ...Object.keys(state.data?.engines?.rag?.knowledge_bases || {}),
     ...(state.data?.knowledge_bases instanceof Array ? state.data.knowledge_bases.map(item => item.name || item.knowledge_base) : []),
@@ -19,31 +18,43 @@ export function createWorkspace() {
   function notify(message, error = false) {
     const item = { id: Date.now() + Math.random(), message, error };
     state.messages = [...state.messages.filter(entry => entry.message !== message), item].slice(-2);
-    setTimeout(() => { state.messages = state.messages.filter(entry => entry !== item && entry.id !== item.id); }, 6000);
+    setTimeout(() => { state.messages = state.messages.filter(entry => entry !== item && entry.id !== item.id); }, error ? 6000 : 2600);
   }
-  async function refresh() {
-    if (!stateRequest) stateRequest = request('/api/state').then(data => { state.data = data; return data; })
-      .finally(() => { stateRequest = null; });
-    return stateRequest;
+  // Share ordinary reads. A write must start a fresh read, and the old one
+  // must neither commit its response nor clear the newer request.
+  function readLatest(key, force, read, commit, current) {
+    if (!force && requests.has(key)) return requests.get(key);
+    const pending = read().then(data => {
+      if (requests.get(key) !== pending) return requests.get(key) ?? current();
+      commit(data);
+      return current();
+    }).finally(() => {
+      if (requests.get(key) === pending) requests.delete(key);
+    });
+    requests.set(key, pending);
+    return pending;
   }
-  async function loadBatches() {
-    if (!batchRequest) batchRequest = request('/api/batches').then(data => {
-      state.batches = data.batches || []; return state.batches;
-    }).finally(() => { batchRequest = null; });
-    return batchRequest;
+  function applyState(data) {
+    requests.delete('state');
+    state.data = data;
+  }
+  function refresh(force = false) {
+    return readLatest('state', force, () => request('/api/state'),
+      data => { state.data = data; }, () => state.data);
+  }
+  function loadBatches(force = false) {
+    return readLatest('batches', force, () => request('/api/batches'),
+      data => { state.batches = data.batches || []; }, () => state.batches);
   }
   async function loadDocuments(kb = state.kb, force = false) {
-    if (documentRequests.has(kb)) return documentRequests.get(kb);
-    if (!force && state.documents[kb]) return state.documents[kb];
-    const pending = Promise.all([
+    const key = 'documents:' + kb;
+    if (!force && !requests.has(key) && state.documents[kb]) return state.documents[kb];
+    return readLatest(key, force, () => Promise.all([
       request(`/api/knowledge/documents?knowledge_base=${encodeURIComponent(kb)}`),
       request(`/api/governance/rules?knowledge_base=${encodeURIComponent(kb)}`),
-    ]).then(([docs, rules]) => {
+    ]), ([docs, rules]) => {
       state.documents[kb] = docs.documents || []; state.rules[kb] = rules;
-      return state.documents[kb];
-    }).finally(() => documentRequests.delete(kb));
-    documentRequests.set(kb, pending);
-    return pending;
+    }, () => state.documents[kb]);
   }
   function selectKb(kb) {
     ++batchOpenVersion;
@@ -52,7 +63,8 @@ export function createWorkspace() {
     state.kb = name; localStorage.setItem('tagloop.currentKb', state.kb);
     return loadDocuments(state.kb);
   }
-  function navigate(view, batchId = state.batchId) {
+  function navigate(view, batchId = state.batchId, focusId = null) {
+    state.focusId = focusId;
     ++batchOpenVersion;
     if (view === 'home' && batchId) view = 'review';
     state.view = view; state.batchId = batchId;
@@ -71,26 +83,30 @@ export function createWorkspace() {
     const knowledgeBase = state.kb;
     const version = batchOpenVersion;
     localStorage.setItem('tagloop.lastPolicyBatch', payload.batch_id);
-    await loadBatches();
+    await loadBatches(true);
     if (version === batchOpenVersion && knowledgeBase === state.kb) await openExistingBatch(payload.batch_id);
     else notify(`清单已导入「${knowledgeBase}」，可以稍后从该库继续核对`);
     if (payload.task) {
       notify(`已提交 ${payload.total} 条，正在生成建议`);
-      try { await waitForTask(payload.task); await Promise.all([loadBatches(), refresh()]); }
+      try { await waitForTask(payload.task); await Promise.all([loadBatches(true), refresh(true)]); }
       catch (error) { notify(error.message, true); }
     }
   }
   async function task(path, body) {
     const data = await post(path, body);
     const result = await waitForTask(data.task || data.result?.task);
-    await refresh(); return result;
+    await refresh(true); return result;
   }
-  function trackTask(initial) {
-    if (!initial) return;
-    return waitForTask(initial).then(() => Promise.all([refresh(), loadBatches()]))
-      .catch(error => notify(error.message, true));
+  async function trackTask(initial) {
+    const tasks = (Array.isArray(initial) ? initial : [initial]).filter(Boolean);
+    if (!tasks.length) return;
+    const results = await Promise.allSettled(tasks.map(item => waitForTask(item)));
+    const failed = results.filter(result => result.status === 'rejected');
+    if (failed.length) notify(`${failed.length} 个后台任务未完成，${failed[0].reason.message}`, true);
+    try { await Promise.all([refresh(true), loadBatches(true)]); }
+    catch (error) { notify(error.message, true); }
   }
-  return { state, knowledgeBases, batch, notify, refresh, loadBatches, loadDocuments, selectKb, navigate, openBatch, openExistingBatch, task, trackTask };
+  return { state, knowledgeBases, batch, notify, refresh, applyState, loadBatches, loadDocuments, selectKb, navigate, openBatch, openExistingBatch, task, trackTask };
 }
 
 export const workspaceKey = Symbol('workspace');

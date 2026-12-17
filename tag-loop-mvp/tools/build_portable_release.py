@@ -1,10 +1,11 @@
 """Build a separate, relocatable Windows distribution; never copy operator data."""
 import argparse
-from hashlib import file_digest, sha256
+from hashlib import file_digest
 import importlib.metadata as metadata
 import json
 import os
 from pathlib import Path, PurePosixPath
+from collections import deque
 import shutil
 import sys
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -88,6 +89,23 @@ def copy_distribution(dist, site, target):
                 copy_file(source, destination)
 
 
+def add_web_dependencies(names, web, installed, web_site, target):
+    from packaging.requirements import Requirement
+    queue = deque(names)
+    checked = set()
+    while queue:
+        name = queue.popleft().lower().replace('_', '-')
+        if name in checked:
+            continue
+        checked.add(name)
+        if name not in installed:
+            copy_distribution(web[name], web_site, target)
+            installed[name] = web[name]
+        for requirement in map(Requirement, installed[name].requires or []):
+            if requirement.marker is None or requirement.marker.evaluate({'extra': ''}):
+                queue.append(requirement.name)
+
+
 def verify_directory(directory):
     directory = Path(directory).resolve()
     manifest = json.loads((directory / MANIFEST).read_text(encoding='utf-8'))
@@ -112,10 +130,10 @@ def build(output, *, version, python_home, ml_site, web_site, demo_domain):
         raise FileExistsError(output)
     output.mkdir(parents=True)
     print('Copying public application files...', flush=True)
-    extra = {'frontend/src/views/ClassificationView.vue', 'frontend/src/views/TrainingView.vue',
-             'src/model_export.py', 'src/reason_export.py',
-             'tools/build_portable_release.py', 'tools/portable_runtime.py'}
+    extra = {'tools/build_portable_release.py', 'tools/portable_runtime.py'}
     for name in sorted(set(FILES) | extra):
+        if name.startswith(('examples/seed/', 'examples/manual_', 'docs/验收记录/')) or name == 'docs/完整版免安装包验收记录.md':
+            continue
         copy_file(ROOT / name, output / name)
     print('Copying relocatable Python and ML dependencies...', flush=True)
     runtime = output / 'runtime'
@@ -124,28 +142,26 @@ def build(output, *, version, python_home, ml_site, web_site, demo_domain):
     copy_tree(ml_site, site)
     installed = distributions(ml_site)
     web = distributions(web_site)
-    for name in ['flask', 'openpyxl', 'jieba', 'blinker', 'werkzeug', 'itsdangerous', 'et-xmlfile']:
-        if name not in installed:
-            copy_distribution(web[name], web_site, site)
-            installed[name] = web[name]
+    add_web_dependencies(['python-multipart', 'openpyxl', 'jieba', 'langgraph'], web, installed, web_site, site)
     write_pth(runtime)
     copy_vc_runtime(runtime)
     (output / 'runtime-dependencies.txt').write_text(
         ''.join(f'{d.metadata["Name"]}=={d.version}\n' for d in sorted(installed.values(), key=lambda d: d.metadata['Name'].lower())),
         encoding='utf-8')
-    print('Copying local model bases and public demo inference weights...', flush=True)
+    print('Copying local model bases and public experimental classifiers...', flush=True)
     copy_tree(ROOT / 'vendor/jev', output / 'vendor/jev')
     for name in ['bge', 'reason_base']:
         copy_tree(ROOT / 'models' / name, output / 'models' / name)
-    domain_key = sha256(demo_domain.encode('utf-8')).hexdigest()
-    source = ROOT / 'models/setfit' / domain_key[:16]
-    copied = output / 'models/setfit' / domain_key[:16]
-    copy_tree(source / 'encoder', copied / 'encoder')
-    for name in ['head.joblib', 'metadata.json']:
-        copy_file(source / name, copied / name)
-    (copied / 'samples.json').write_text('[]', encoding='utf-8')
-    copy_file(ROOT / 'models/reason_models' / f'reason-{domain_key}.zip',
-              output / 'models/reason_models' / f'reason-{domain_key}.zip')
+    profile = Path('models/experiments/public-enterprise-heads-20261210/bundle-hr-recruitment-v4')
+    bundle = json.loads((ROOT / profile / 'manifest.json').read_text(encoding='utf-8'))
+    bundle['files'] = {name: digest for name, digest in bundle['files'].items()
+                       if name.startswith(('encoder/', 'heads/'))}
+    for name, digest in bundle['files'].items():
+        source = ROOT / profile / name
+        if file_info(source)['sha256'] != digest:
+            raise ValueError(f'Public classifier failed integrity check: {name}')
+        copy_file(source, output / profile / name)
+    (output / profile / 'manifest.json').write_text(json.dumps(bundle, indent=2), encoding='utf-8')
     start = '@echo off\r\nsetlocal\r\ncd /d "%~dp0"\r\n"runtime\\python.exe" -B -m tools.portable_runtime start\r\nif errorlevel 1 pause\r\n'
     stop = '@echo off\r\nsetlocal\r\ncd /d "%~dp0"\r\n"runtime\\python.exe" -B -m tools.portable_runtime stop\r\nif errorlevel 1 pause\r\n'
     (output / 'start.bat').write_bytes(start.encode('ascii'))
@@ -163,13 +179,20 @@ def build(output, *, version, python_home, ml_site, web_site, demo_domain):
         '模型和依赖均在包内，运行不下载模型。解压和使用建议至少15GB可用空间、16GB内存；'
         '没有兼容显卡时使用CPU，理由生成可能较慢。目标是Windows x64，不适用于macOS/ARM。\n'
         '若提示端口占用，请先停止电脑上另一份分级台，不会自动结束其他程序。\n\n'
-        '数据保存在本包data/，请保留整个文件夹并做好备份。首次新建业务库，仅预置公开CRM演示制度与规则；'
-        '不带开发电脑业务数据库或训练样本。示例清单在examples/retail-crm-demo/。\n'
-        f'内置演示模型对应的库名：{demo_domain}\n'
-        '请在分类分级页面选择该演示库，上传第一期清单练习。分级模型与理由适配参数来自已有演示训练结果。\n'
+        '数据保存在本包data/。首次启动只预置虚构CRM演示制度与规则，训练样本为零。'
+        '包内有基础模型和公开演示用的行业分类器。没有复制开发机的业务库、本库训练模型或理由适配器。\n\n'
+        f'演示时进入「分类分级」，选择「{demo_domain}」，勾选「AI 分级助手」。\n'
+        '上传 examples/retail-crm-demo/07-企业原表导入示例.xlsx，选「CRM资产清单」。如修改盘点期，先点「重新检查」。\n'
+        '预览会问官网客服热线是否获批、是否公示。练习时可保留「不确定，稍后核对」，观察它进入逐条核对。'
+        '模拟已查到两项证据时，可以两项选「是，已核实」，再观察它是否进入常规项。\n'
+        '点「确认导入并生成建议」。先核对高风险和有冲突的记录，再填写审核人，一起确认剩余常规项，下载最终 CSV。'
+        '改等级才需要写改判理由。导出后可以按资产编号回填。\n'
+        '想试第二期，回到上传入口，使用 04-第二期资产清单.csv。保持使用同一知识库、同一模式。'
+        '只有满足沿用条件的记录会沿用。完整操作参见 docs/分级台使用说明.md。\n'
         '启动和保存审核不触发训练。训练是单独的手动操作；本包验收没有训练。\n\n'
         '打不开时查看logs/portable-startup.log以及各服务err日志。运行“验证完整性.bat”可以核对完整文件。\n'
-        '这是新免安装包，不是旧的源码试点ZIP。原开发说明和安装脚本仅供维护人员参考，日常无需执行。\n'
+        '需要换电脑时，把整份ZIP复制过去解压。要迁移自己后续的操作记录，请先停止旧包，再备份data。'
+        '历史文件的备份与恢复参见 docs/交付与验收.md 的「备份、升级和恢复」。\n'
         'Python许可保存在runtime/LICENSE.txt；第三方依赖许可保留在各dist-info目录；'
         'JEV和BGE许可在vendor/jev/、ops/licenses/；Qwen来源为Qwen2.5-0.5B-Instruct，Apache-2.0。\n'
         '本版本只在本机提供服务，多人联网使用另需登录、权限和部署方案。\n')
@@ -192,7 +215,7 @@ def main():
     parser.add_argument('--python-home', type=Path, default=Path(sys.base_prefix))
     parser.add_argument('--ml-site', type=Path, default=ROOT / '.venv-ml/Lib/site-packages')
     parser.add_argument('--web-site', type=Path, default=ROOT / '.venv/Lib/site-packages')
-    parser.add_argument('--demo-domain', default='CRM真实训练实验-20261130-172404')
+    parser.add_argument('--demo-domain', default='澄禾零售 CRM 演示库')
     args = parser.parse_args()
     if args.verify:
         data = verify_directory(args.verify)
