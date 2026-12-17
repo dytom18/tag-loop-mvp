@@ -38,6 +38,15 @@ class ModelExportServiceTests(unittest.TestCase):
             self.api = create_bge_app()
         return TestClient(self.api)
 
+    def test_equivalent_root_path_does_not_hide_a_complete_model(self):
+        from src.model_export import classification_export_status
+        with self.service_client():
+            # Like a Windows 8.3 temp directory, this path changes on resolve().
+            alias = self.model_root / '..' / 'models'
+            self.assertNotEqual(alias, alias.resolve())
+            self.assertTrue(classification_export_status(alias, 'CRM')['ready'])
+            self.assertFalse(classification_export_status(alias, 'other')['ready'])
+
     def test_status_is_scoped_and_never_trains(self):
         with self.service_client() as client:
             with patch('src.services.bge_service.MODEL_ROOT', self.model_root):

@@ -25,10 +25,14 @@ def classification_model_path(model_root: Path, domain: str) -> Path:
 
 
 def classification_export_status(model_root: Path, domain: str) -> dict:
-    source = classification_model_path(model_root, domain)
     unavailable = {'ready': False, 'portable': False, 'reason': '当前知识库还没有可导出的完整分级模型',
                    'message': '当前知识库还没有可导出的完整分级模型'}
     try:
+        # Windows may supply an 8.3 temp path. Normalize the root before
+        # comparing children, without allowing links to redirect model reads.
+        if any(p.is_symlink() or p.is_junction() for p in (model_root, *model_root.parents)):
+            return unavailable
+        source = classification_model_path(model_root.resolve(strict=True), domain)
         if source.is_symlink() or source.is_junction() or not source.is_dir():
             return unavailable
         required = {'metadata.json', 'head.joblib'} | {f'encoder/{name}' for name in ENCODER_FILES}
